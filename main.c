@@ -1,39 +1,46 @@
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <stdbool.h>
 #include <windows.h>
 
 #define WORLD_SCALE_FACTOR 2
 #define MIN_WORLD_WIDTH 120
 #define MIN_WORLD_HEIGHT 60
 #define RANDOM_FILL_PERCENT 38
+
 #define LIVE_CELL '#'
 #define DEAD_CELL '.'
 #define BORDER_CELL '@'
+
 #define FRAME_DELAY_MS 33
 #define INITIAL_SIMULATION_DELAY_MS 180
 #define MIN_SIMULATION_DELAY_MS 30
 #define MAX_SIMULATION_DELAY_MS 800
 #define SIMULATION_DELAY_STEP_MS 20
+
 #define RESIZE_ANIMATION_MS 2000
-#define EDGE_CHARSET "@?"
+#define EDGE_CHARSET "_/->"
+
 #define CAMERA_MOVE_DELAY_MS 5
-#define SPEED_CONTROL_DELAY_MS 60
+#define SPEED_CONTROL_DELAY_MS 10
 #define RESET_CONTROL_DELAY_MS 160
 
+/** @brief Stores the full simulated world, including the border and all cells. */
 typedef struct {
     int width;
     int height;
     char *cells;
 } World;
 
+/** @brief Stores the visible size of the current console window in characters. */
 typedef struct {
     short width;
     short height;
 } ConsoleSize;
 
+/** @brief Holds state for the temporary spinning edge animation shown after resize. */
 typedef struct {
     DWORD started_at;
     int active;
@@ -41,12 +48,14 @@ typedef struct {
     char *ring_chars;
 } ResizeAnimation;
 
+/** @brief Tracks the top-left corner of the viewport inside the larger world. */
 typedef struct {
     int x;
     int y;
     DWORD last_move_at;
 } Camera;
 
+/** @brief Stores timing information for simulation ticks and hotkey throttling. */
 typedef struct {
     DWORD last_step_at;
     DWORD last_speed_change_at;
@@ -54,27 +63,37 @@ typedef struct {
     DWORD last_reset_at;
 } Simulation;
 
+/* ========================================================================== */
+/* World Generation                                                            */
+/* ========================================================================== */
+
+/**
+ * @brief Return a random Conway cell for new or randomized map areas.
+ *
+ * @return LIVE_CELL or DEAD_CELL based on RANDOM_FILL_PERCENT.
+ */
 static char random_cell(void) {
     return (rand() % 100) < RANDOM_FILL_PERCENT ? LIVE_CELL : DEAD_CELL;
 }
 
+/**
+ * @brief Return one random character used by the resize border animation.
+ *
+ * @return A character from EDGE_CHARSET.
+ */
 static char random_edge_char(void) {
     size_t charset_length = strlen(EDGE_CHARSET);
     return EDGE_CHARSET[rand() % charset_length];
 }
 
-static int get_console_size(HANDLE console, ConsoleSize *size) {
-    CONSOLE_SCREEN_BUFFER_INFO info;
-
-    if (!GetConsoleScreenBufferInfo(console, &info)) {
-        return 0;
-    }
-
-    size->width = (short)(info.srWindow.Right - info.srWindow.Left + 1);
-    size->height = (short)(info.srWindow.Bottom - info.srWindow.Top + 1);
-    return size->width > 0 && size->height > 0;
-}
-
+/**
+ * @brief Allocate and initialize the backing world grid.
+ *
+ * @param world Destination world structure.
+ * @param width Requested world width.
+ * @param height Requested world height.
+ * @return 1 on success, 0 if allocation fails.
+ */
 static int create_world(World *world, int width, int height) {
     int cell_count = width * height;
 
@@ -93,6 +112,11 @@ static int create_world(World *world, int width, int height) {
     return 1;
 }
 
+/**
+ * @brief Paint the outer world border with a non-simulated wall character.
+ *
+ * @param world World whose border should become BORDER_CELL.
+ */
 static void apply_world_border(World *world) {
     if (world->cells == NULL || world->width <= 0 || world->height <= 0) {
         return;
@@ -109,6 +133,12 @@ static void apply_world_border(World *world) {
     }
 }
 
+/**
+ * @brief Fill the entire world with a single character value.
+ *
+ * @param world World to clear.
+ * @param fill Character used for every cell.
+ */
 static void clear_world(World *world, char fill) {
     if (world->cells == NULL) {
         return;
@@ -117,6 +147,14 @@ static void clear_world(World *world, char fill) {
     memset(world->cells, fill, (size_t)world->width * (size_t)world->height);
 }
 
+/**
+ * @brief Safely assign a single cell if the target coordinates are valid.
+ *
+ * @param world World to modify.
+ * @param x X coordinate inside the world.
+ * @param y Y coordinate inside the world.
+ * @param value Character to write.
+ */
 static void set_cell(World *world, int x, int y, char value) {
     if (x < 0 || x >= world->width || y < 0 || y >= world->height) {
         return;
@@ -125,6 +163,15 @@ static void set_cell(World *world, int x, int y, char value) {
     world->cells[y * world->width + x] = value;
 }
 
+/**
+ * @brief Stamp an ASCII pattern into the world using LIVE_CELL as the active mark.
+ *
+ * @param world World to modify.
+ * @param origin_x Left position of the pattern.
+ * @param origin_y Top position of the pattern.
+ * @param pattern Array of C strings representing rows.
+ * @param pattern_height Number of rows in the pattern.
+ */
 static void stamp_pattern(World *world, int origin_x, int origin_y, const char *pattern[], int pattern_height) {
     for (int y = 0; y < pattern_height; ++y) {
         int pattern_width = (int)strlen(pattern[y]);
@@ -137,6 +184,11 @@ static void stamp_pattern(World *world, int origin_x, int origin_y, const char *
     }
 }
 
+/**
+ * @brief Seed the repeatable demo layout shown on startup and after pressing R.
+ *
+ * @param world World to initialize.
+ */
 static void seed_demo_patterns(World *world) {
     static const char *glider[] = {
         ".#.",
@@ -175,6 +227,11 @@ static void seed_demo_patterns(World *world) {
     apply_world_border(world);
 }
 
+/**
+ * @brief Fill the interior of the map with a fresh random pattern.
+ *
+ * @param world World to randomize.
+ */
 static void seed_random_map(World *world) {
     for (int y = 1; y < world->height - 1; ++y) {
         for (int x = 1; x < world->width - 1; ++x) {
@@ -185,6 +242,16 @@ static void seed_random_map(World *world) {
     apply_world_border(world);
 }
 
+/**
+ * @brief Grow the world when the console window becomes larger.
+ *
+ * Existing cells are preserved and only the newly added area is randomized.
+ *
+ * @param world World to resize.
+ * @param visible_width Current console width.
+ * @param visible_height Current console height.
+ * @return 1 on success, 0 if allocation fails.
+ */
 static int ensure_world_capacity(World *world, int visible_width, int visible_height) {
     int required_width = visible_width * WORLD_SCALE_FACTOR;
     int required_height = visible_height * WORLD_SCALE_FACTOR;
@@ -235,6 +302,51 @@ static int ensure_world_capacity(World *world, int visible_width, int visible_he
     return 1;
 }
 
+/* ========================================================================== */
+/* Console And Camera                                                          */
+/* ========================================================================== */
+
+/**
+ * @brief Query the currently visible console window size from the Windows API.
+ *
+ * @param console Console output handle.
+ * @param size Output structure receiving width and height.
+ * @return 1 on success, 0 if the API call fails.
+ */
+static int get_console_size(HANDLE console, ConsoleSize *size) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+
+    if (!GetConsoleScreenBufferInfo(console, &info)) {
+        return 0;
+    }
+
+    size->width = (short)(info.srWindow.Right - info.srWindow.Left + 1);
+    size->height = (short)(info.srWindow.Bottom - info.srWindow.Top + 1);
+    return size->width > 0 && size->height > 0;
+}
+
+/**
+ * @brief Hide the blinking console cursor so the ASCII view looks cleaner.
+ *
+ * @param console Console output handle.
+ */
+static void hide_cursor(HANDLE console) {
+    CONSOLE_CURSOR_INFO cursor_info;
+
+    if (GetConsoleCursorInfo(console, &cursor_info)) {
+        cursor_info.bVisible = FALSE;
+        SetConsoleCursorInfo(console, &cursor_info);
+    }
+}
+
+/**
+ * @brief Clamp one camera axis so the viewport cannot scroll out of bounds.
+ *
+ * @param value Desired camera coordinate.
+ * @param world_size Size of the world on this axis.
+ * @param visible_size Size of the viewport on this axis.
+ * @return A safe camera coordinate.
+ */
 static int clamp_camera_axis(int value, int world_size, int visible_size) {
     int max_offset = world_size - visible_size;
 
@@ -253,17 +365,41 @@ static int clamp_camera_axis(int value, int world_size, int visible_size) {
     return value;
 }
 
+/**
+ * @brief Clamp both camera coordinates against the world bounds.
+ *
+ * @param camera Camera to clamp.
+ * @param world World used as bounds.
+ * @param visible_width Current viewport width.
+ * @param visible_height Current viewport height.
+ */
 static void clamp_camera(Camera *camera, const World *world, short visible_width, short visible_height) {
     camera->x = clamp_camera_axis(camera->x, world->width, visible_width);
     camera->y = clamp_camera_axis(camera->y, world->height, visible_height);
 }
 
+/**
+ * @brief Recenter the viewport onto the middle of the world.
+ *
+ * @param camera Camera to move.
+ * @param world World used for centering.
+ * @param visible_width Current viewport width.
+ * @param visible_height Current viewport height.
+ */
 static void center_camera(Camera *camera, const World *world, short visible_width, short visible_height) {
     camera->x = (world->width - visible_width) / 2;
     camera->y = (world->height - visible_height) / 2;
     clamp_camera(camera, world, visible_width, visible_height);
 }
 
+/**
+ * @brief Read the arrow keys and pan the camera through the larger world.
+ *
+ * @param camera Camera to update.
+ * @param world World used for bounds checking.
+ * @param visible_width Current viewport width.
+ * @param visible_height Current viewport height.
+ */
 static void update_camera_from_input(Camera *camera, const World *world, short visible_width, short visible_height) {
     DWORD now = GetTickCount();
     bool moved = false;
@@ -298,31 +434,20 @@ static void update_camera_from_input(Camera *camera, const World *world, short v
     }
 }
 
-static void update_speed_from_input(Simulation *simulation) {
-    DWORD now = GetTickCount();
-    bool changed = false;
+/* ========================================================================== */
+/* Simulation                                                                  */
+/* ========================================================================== */
 
-    if (now - simulation->last_speed_change_at < SPEED_CONTROL_DELAY_MS) {
-        return;
-    }
-
-    if ((GetAsyncKeyState('Q') & 0x8000) && simulation->step_delay_ms > MIN_SIMULATION_DELAY_MS) {
-        DWORD next_delay = simulation->step_delay_ms - SIMULATION_DELAY_STEP_MS;
-        simulation->step_delay_ms = next_delay < MIN_SIMULATION_DELAY_MS ? MIN_SIMULATION_DELAY_MS : next_delay;
-        changed = true;
-    }
-
-    if ((GetAsyncKeyState('E') & 0x8000) && simulation->step_delay_ms < MAX_SIMULATION_DELAY_MS) {
-        DWORD next_delay = simulation->step_delay_ms + SIMULATION_DELAY_STEP_MS;
-        simulation->step_delay_ms = next_delay > MAX_SIMULATION_DELAY_MS ? MAX_SIMULATION_DELAY_MS : next_delay;
-        changed = true;
-    }
-
-    if (changed) {
-        simulation->last_speed_change_at = now;
-    }
-}
-
+/**
+ * @brief Count the alive neighbors around one cell.
+ *
+ * Only LIVE_CELL contributes to Conway's rules; BORDER_CELL is ignored.
+ *
+ * @param world World to read from.
+ * @param x X position of the target cell.
+ * @param y Y position of the target cell.
+ * @return Number of live neighbors from 0 to 8.
+ */
 static int count_live_neighbors(const World *world, int x, int y) {
     int neighbors = 0;
 
@@ -351,6 +476,12 @@ static int count_live_neighbors(const World *world, int x, int y) {
     return neighbors;
 }
 
+/**
+ * @brief Calculate one full Conway generation and replace the old world state.
+ *
+ * @param world World to advance.
+ * @return 1 on success, 0 if allocation fails.
+ */
 static int step_simulation(World *world) {
     char *next_cells = (char *)malloc((size_t)world->width * (size_t)world->height);
 
@@ -380,6 +511,13 @@ static int step_simulation(World *world) {
     return 1;
 }
 
+/**
+ * @brief Advance the world only when the configured simulation delay has elapsed.
+ *
+ * @param world World to simulate.
+ * @param simulation Timing state for the simulation.
+ * @return 1 on success, 0 if stepping the simulation fails.
+ */
 static int try_step_simulation(World *world, Simulation *simulation) {
     DWORD now = GetTickCount();
 
@@ -395,6 +533,49 @@ static int try_step_simulation(World *world, Simulation *simulation) {
     return 1;
 }
 
+/* ========================================================================== */
+/* Input                                                                       */
+/* ========================================================================== */
+
+/**
+ * @brief Handle Q/E speed control while keeping changes nicely rate-limited.
+ *
+ * @param simulation Simulation timing state to modify.
+ */
+static void update_speed_from_input(Simulation *simulation) {
+    DWORD now = GetTickCount();
+    bool changed = false;
+
+    if (now - simulation->last_speed_change_at < SPEED_CONTROL_DELAY_MS) {
+        return;
+    }
+
+    if ((GetAsyncKeyState('Q') & 0x8000) && simulation->step_delay_ms > MIN_SIMULATION_DELAY_MS) {
+        DWORD next_delay = simulation->step_delay_ms - SIMULATION_DELAY_STEP_MS;
+        simulation->step_delay_ms = next_delay < MIN_SIMULATION_DELAY_MS ? MIN_SIMULATION_DELAY_MS : next_delay;
+        changed = true;
+    }
+
+    if ((GetAsyncKeyState('E') & 0x8000) && simulation->step_delay_ms < MAX_SIMULATION_DELAY_MS) {
+        DWORD next_delay = simulation->step_delay_ms + SIMULATION_DELAY_STEP_MS;
+        simulation->step_delay_ms = next_delay > MAX_SIMULATION_DELAY_MS ? MAX_SIMULATION_DELAY_MS : next_delay;
+        changed = true;
+    }
+
+    if (changed) {
+        simulation->last_speed_change_at = now;
+    }
+}
+
+/**
+ * @brief Restore the original demo map and recenter the viewport.
+ *
+ * @param world World to reset.
+ * @param camera Camera to recenter.
+ * @param simulation Simulation state to retime.
+ * @param visible_width Current viewport width.
+ * @param visible_height Current viewport height.
+ */
 static void restart_demo_map(
     World *world,
     Camera *camera,
@@ -406,6 +587,15 @@ static void restart_demo_map(
     simulation->last_step_at = GetTickCount();
 }
 
+/**
+ * @brief Generate a fresh random map and recenter the viewport.
+ *
+ * @param world World to reset.
+ * @param camera Camera to recenter.
+ * @param simulation Simulation state to retime.
+ * @param visible_width Current viewport width.
+ * @param visible_height Current viewport height.
+ */
 static void restart_random_map(
     World *world,
     Camera *camera,
@@ -417,6 +607,15 @@ static void restart_random_map(
     simulation->last_step_at = GetTickCount();
 }
 
+/**
+ * @brief Handle the restart hotkeys R and N with basic debounce timing.
+ *
+ * @param world World to reset when needed.
+ * @param camera Camera to recenter after reset.
+ * @param simulation Simulation timing state.
+ * @param visible_width Current viewport width.
+ * @param visible_height Current viewport height.
+ */
 static void update_reset_from_input(
     World *world,
     Camera *camera,
@@ -441,15 +640,17 @@ static void update_reset_from_input(
     }
 }
 
-static void hide_cursor(HANDLE console) {
-    CONSOLE_CURSOR_INFO cursor_info;
+/* ========================================================================== */
+/* Resize Animation And Rendering                                              */
+/* ========================================================================== */
 
-    if (GetConsoleCursorInfo(console, &cursor_info)) {
-        cursor_info.bVisible = FALSE;
-        SetConsoleCursorInfo(console, &cursor_info);
-    }
-}
-
+/**
+ * @brief Compute the number of character positions on the current screen border.
+ *
+ * @param visible_width Current viewport width.
+ * @param visible_height Current viewport height.
+ * @return Number of perimeter positions.
+ */
 static int get_perimeter_length(short visible_width, short visible_height) {
     if (visible_width <= 0 || visible_height <= 0) {
         return 0;
@@ -470,6 +671,11 @@ static int get_perimeter_length(short visible_width, short visible_height) {
     return (visible_width * 2) + ((visible_height - 2) * 2);
 }
 
+/**
+ * @brief Free the allocated buffer for the resize animation.
+ *
+ * @param animation Animation state to clear.
+ */
 static void free_resize_animation(ResizeAnimation *animation) {
     free(animation->ring_chars);
     animation->ring_chars = NULL;
@@ -477,6 +683,14 @@ static void free_resize_animation(ResizeAnimation *animation) {
     animation->active = 0;
 }
 
+/**
+ * @brief Create a fresh spinning border animation after a console resize.
+ *
+ * @param animation Animation state to initialize.
+ * @param visible_width Current viewport width.
+ * @param visible_height Current viewport height.
+ * @return 1 on success, 0 if allocation fails or perimeter is invalid.
+ */
 static int start_resize_animation(ResizeAnimation *animation, short visible_width, short visible_height) {
     int perimeter_length = get_perimeter_length(visible_width, visible_height);
 
@@ -500,6 +714,15 @@ static int start_resize_animation(ResizeAnimation *animation, short visible_widt
     return 1;
 }
 
+/**
+ * @brief Write one character to a logical border position in the frame buffer.
+ *
+ * @param frame Output frame buffer.
+ * @param visible_width Frame width.
+ * @param visible_height Frame height.
+ * @param index Perimeter index.
+ * @param value Character to draw.
+ */
 static void write_edge_cell(char *frame, short visible_width, short visible_height, int index, char value) {
     int x = 0;
     int y = 0;
@@ -536,6 +759,14 @@ static void write_edge_cell(char *frame, short visible_width, short visible_heig
     frame[y * visible_width + x] = value;
 }
 
+/**
+ * @brief Draw the animated resize border on top of the current frame.
+ *
+ * @param frame Output frame buffer.
+ * @param visible_width Frame width.
+ * @param visible_height Frame height.
+ * @param animation Active resize animation state.
+ */
 static void overlay_resize_animation(
     char *frame,
     short visible_width,
@@ -561,6 +792,19 @@ static void overlay_resize_animation(
     }
 }
 
+/**
+ * @brief Render the visible camera region of the world into the console.
+ *
+ * The function first copies the viewport into a temporary frame buffer and then
+ * overlays the resize animation if it is active.
+ *
+ * @param console Console output handle.
+ * @param world World to render.
+ * @param visible_width Current viewport width.
+ * @param visible_height Current viewport height.
+ * @param camera Current viewport position.
+ * @param animation Optional resize animation overlay.
+ */
 static void render_world(
     HANDLE console,
     const World *world,
@@ -603,6 +847,18 @@ static void render_world(
     free(frame);
 }
 
+/* ========================================================================== */
+/* Program Entry                                                               */
+/* ========================================================================== */
+
+/**
+ * @brief Program entry point.
+ *
+ * Initializes the console, creates the world, seeds the first map, and then
+ * continuously processes resize/input/simulation/rendering in the main loop.
+ *
+ * @return 0 on normal exit, 1 if initialization or runtime allocation fails.
+ */
 int main(void) {
     HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
     ConsoleSize console_size;
@@ -620,6 +876,7 @@ int main(void) {
     srand((unsigned int)time(NULL));
     hide_cursor(console);
     previous_size = console_size;
+
     simulation.step_delay_ms = INITIAL_SIMULATION_DELAY_MS;
     simulation.last_step_at = GetTickCount();
     simulation.last_speed_change_at = GetTickCount();
@@ -636,7 +893,7 @@ int main(void) {
         fprintf(stderr, "Failed to allocate the world grid.\n");
         return 1;
     }
-
+    clear_world(&world, DEAD_CELL);
     seed_demo_patterns(&world);
     center_camera(&camera, &world, console_size.width, console_size.height);
 
