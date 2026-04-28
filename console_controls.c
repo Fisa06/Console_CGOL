@@ -17,6 +17,11 @@ static short clamp_short(short value, short minimum, short maximum) {
     return value;
 }
 
+/** @brief Return whether either Ctrl key is currently being held down. */
+static int control_pressed(void) {
+    return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+}
+
 /** @brief Clamp one integer between the provided minimum and maximum bounds. */
 static int clamp_int(int value, int minimum, int maximum) {
     if (value < minimum) {
@@ -62,6 +67,7 @@ static void adjust_console_zoom(HANDLE console, int delta) {
     SetCurrentConsoleFontEx(console, FALSE, &font_info);
 }
 
+/** @brief Query the current classic console font metrics from the active screen buffer. */
 int get_console_font_size(HANDLE console, short *font_width, short *font_height) {
     CONSOLE_FONT_INFOEX font_info;
 
@@ -81,6 +87,7 @@ int get_console_font_size(HANDLE console, short *font_width, short *font_height)
     return 1;
 }
 
+/** @brief Derive an integer render scale from the current font size versus the startup font size. */
 int get_world_render_scale(short base_font_width, short base_font_height, short font_width, short font_height) {
     int width_ratio;
     int height_ratio;
@@ -95,6 +102,7 @@ int get_world_render_scale(short base_font_width, short base_font_height, short 
     return clamp_int(width_ratio < height_ratio ? width_ratio : height_ratio, 1, MAX_RENDER_SCALE);
 }
 
+/** @brief Convert a visible console dimension into logical world cells for the active render scale. */
 short get_world_view_size(short visible_size, int render_scale) {
     int logical_size;
 
@@ -110,6 +118,7 @@ short get_world_view_size(short visible_size, int render_scale) {
     return (short)logical_size;
 }
 
+/** @brief Read the current visible console window size in characters. */
 int get_console_size(HANDLE console, ConsoleSize *size) {
     CONSOLE_SCREEN_BUFFER_INFO info;
 
@@ -122,6 +131,7 @@ int get_console_size(HANDLE console, ConsoleSize *size) {
     return size->width > 0 && size->height > 0;
 }
 
+/** @brief Hide the blinking OS cursor because the app renders its own cursor state. */
 void hide_cursor(HANDLE console) {
     CONSOLE_CURSOR_INFO cursor_info;
 
@@ -131,6 +141,7 @@ void hide_cursor(HANDLE console) {
     }
 }
 
+/** @brief Process zoom hotkeys and update the console font size when the cooldown allows it. */
 void update_console_zoom_from_input(HANDLE console, DWORD *last_zoom_change_at) {
     DWORD now = GetTickCount();
 
@@ -138,18 +149,21 @@ void update_console_zoom_from_input(HANDLE console, DWORD *last_zoom_change_at) 
         return;
     }
 
-    if (GetAsyncKeyState(VK_ADD) & 0x8000) {
+    if ((GetAsyncKeyState(VK_ADD) & 0x8000) ||
+        (control_pressed() && (GetAsyncKeyState(VK_OEM_PLUS) & 0x8000))) {
         adjust_console_zoom(console, 1);
         *last_zoom_change_at = now;
         return;
     }
 
-    if (GetAsyncKeyState(VK_SUBTRACT) & 0x8000) {
+    if ((GetAsyncKeyState(VK_SUBTRACT) & 0x8000) ||
+        (control_pressed() && (GetAsyncKeyState(VK_OEM_MINUS) & 0x8000))) {
         adjust_console_zoom(console, -1);
         *last_zoom_change_at = now;
     }
 }
 
+/** @brief Clamp one camera axis to the valid scrolling range for the current logical viewport. */
 int clamp_camera_axis(int value, int world_size, int visible_size) {
     int max_offset = world_size - visible_size;
 
@@ -168,21 +182,24 @@ int clamp_camera_axis(int value, int world_size, int visible_size) {
     return value;
 }
 
+/** @brief Clamp both camera axes so the visible viewport stays inside the world bounds. */
 void clamp_camera(Camera *camera, const World *world, short visible_width, short visible_height) {
     camera->x = clamp_camera_axis(camera->x, world->width, visible_width);
     camera->y = clamp_camera_axis(camera->y, world->height, visible_height);
 }
 
+/** @brief Recenter the camera around the middle of the world and clamp the final result. */
 void center_camera(Camera *camera, const World *world, short visible_width, short visible_height) {
     camera->x = (world->width - visible_width) / 2;
     camera->y = (world->height - visible_height) / 2;
     clamp_camera(camera, world, visible_width, visible_height);
 }
 
+/** @brief Move the camera from arrow-key input, including the optional fast Ctrl step. */
 void update_camera_from_input(Camera *camera, const World *world, short visible_width, short visible_height) {
     DWORD now = GetTickCount();
     bool moved = false;
-    int step = (GetAsyncKeyState(VK_CONTROL) & 0x8000) ? FAST_CAMERA_STEP : CAMERA_STEP;
+    int step = control_pressed() ? FAST_CAMERA_STEP : CAMERA_STEP;
 
     if (now - camera->last_move_at < CAMERA_MOVE_DELAY_MS) {
         return;
@@ -214,6 +231,7 @@ void update_camera_from_input(Camera *camera, const World *world, short visible_
     }
 }
 
+/** @brief Reset the editor cursor state to the middle of the current world. */
 void reset_edit_cursor(EditCursor *cursor, const World *world) {
     cursor->x = world->width / 2;
     cursor->y = world->height / 2;
@@ -225,6 +243,7 @@ void reset_edit_cursor(EditCursor *cursor, const World *world) {
     cursor->selected_pattern = 0;
 }
 
+/** @brief Toggle the editor cursor visibility when its blink interval elapses. */
 void update_cursor_blink(EditCursor *cursor) {
     DWORD now = GetTickCount();
 
@@ -234,6 +253,7 @@ void update_cursor_blink(EditCursor *cursor) {
     }
 }
 
+/** @brief Move the edit cursor from WASD input while keeping it inside the editable interior. */
 void update_edit_cursor_from_input(EditCursor *cursor, const World *world) {
     DWORD now = GetTickCount();
     bool moved = false;

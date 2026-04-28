@@ -8,6 +8,7 @@
 #include "simulation.h"
 #include "world.h"
 
+/** @brief Place the currently selected editor tool when Space is pressed and the cooldown allows it. */
 void update_edit_toggle_from_input(EditCursor *cursor, World *world) {
     DWORD now = GetTickCount();
 
@@ -23,9 +24,11 @@ void update_edit_toggle_from_input(EditCursor *cursor, World *world) {
     }
 }
 
+/** @brief Change the selected brush/tool from the supported number-key bindings. */
 void update_pattern_selection_from_input(EditCursor *cursor) {
     DWORD now = GetTickCount();
     int selected_pattern = -1;
+    int control_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
 
     if (now - cursor->last_pattern_select_at < PATTERN_SELECT_DELAY_MS) {
         return;
@@ -33,7 +36,7 @@ void update_pattern_selection_from_input(EditCursor *cursor) {
 
     if ((GetAsyncKeyState(VK_NUMPAD0) & 0x8000) || (GetAsyncKeyState('0') & 0x8000)) {
         selected_pattern = 0;
-    } else if ((GetAsyncKeyState(VK_NUMPAD1) & 0x8000) || (GetAsyncKeyState(VK_OEM_PLUS) & 0x8000)) {
+    } else if ((GetAsyncKeyState(VK_NUMPAD1) & 0x8000) || (!control_down && (GetAsyncKeyState(VK_OEM_PLUS) & 0x8000))) {
         selected_pattern = 1;
     } else if ((GetAsyncKeyState(VK_NUMPAD2) & 0x8000) || (GetAsyncKeyState('2') & 0x8000)) {
         selected_pattern = 2;
@@ -61,6 +64,7 @@ void update_pattern_selection_from_input(EditCursor *cursor) {
     }
 }
 
+/** @brief Count the live neighbors around one world cell while ignoring positions outside the world. */
 int count_live_neighbors(const World *world, int x, int y) {
     int neighbors = 0;
 
@@ -89,6 +93,7 @@ int count_live_neighbors(const World *world, int x, int y) {
     return neighbors;
 }
 
+/** @brief Build the next Conway generation into a fresh buffer and swap it into the world. */
 int step_simulation(World *world) {
     char *next_cells = (char *)malloc((size_t)world->width * (size_t)world->height);
 
@@ -99,15 +104,27 @@ int step_simulation(World *world) {
     memset(next_cells, DEAD_CELL, (size_t)world->width * (size_t)world->height);
 
     for (int y = 1; y < world->height - 1; ++y) {
+        int row = y * world->width;
+        int row_above = row - world->width;
+        int row_below = row + world->width;
+
         for (int x = 1; x < world->width - 1; ++x) {
-            int neighbors = count_live_neighbors(world, x, y);
-            char current = world->cells[y * world->width + x];
+            int cell_index = row + x;
+            int neighbors =
+                (world->cells[row_above + x - 1] == LIVE_CELL) +
+                (world->cells[row_above + x] == LIVE_CELL) +
+                (world->cells[row_above + x + 1] == LIVE_CELL) +
+                (world->cells[row + x - 1] == LIVE_CELL) +
+                (world->cells[row + x + 1] == LIVE_CELL) +
+                (world->cells[row_below + x - 1] == LIVE_CELL) +
+                (world->cells[row_below + x] == LIVE_CELL) +
+                (world->cells[row_below + x + 1] == LIVE_CELL);
+            char current = world->cells[cell_index];
 
             if (current == LIVE_CELL) {
-                next_cells[y * world->width + x] =
-                    (neighbors == 2 || neighbors == 3) ? LIVE_CELL : DEAD_CELL;
+                next_cells[cell_index] = (neighbors == 2 || neighbors == 3) ? LIVE_CELL : DEAD_CELL;
             } else {
-                next_cells[y * world->width + x] = (neighbors == 3) ? LIVE_CELL : DEAD_CELL;
+                next_cells[cell_index] = (neighbors == 3) ? LIVE_CELL : DEAD_CELL;
             }
         }
     }
@@ -118,6 +135,7 @@ int step_simulation(World *world) {
     return 1;
 }
 
+/** @brief Advance the simulation only when enough time has passed for the current speed setting. */
 int try_step_simulation(World *world, Simulation *simulation) {
     DWORD now = GetTickCount();
 
@@ -133,6 +151,7 @@ int try_step_simulation(World *world, Simulation *simulation) {
     return 1;
 }
 
+/** @brief Process Q/E speed changes and clamp the delay to the configured min/max range. */
 void update_speed_from_input(Simulation *simulation) {
     DWORD now = GetTickCount();
     bool changed = false;
@@ -158,6 +177,7 @@ void update_speed_from_input(Simulation *simulation) {
     }
 }
 
+/** @brief Restore the saved run-start world snapshot and resume simulation timing from now. */
 void restore_saved_map(
     World *world,
     const World *saved_world,
@@ -181,6 +201,7 @@ void restore_saved_map(
     simulation->paused = 0;
 }
 
+/** @brief Replace the current world with a freshly generated random map and resume the run. */
 void restart_random_map(
     World *world,
     Camera *camera,
@@ -199,6 +220,7 @@ void restart_random_map(
     simulation->paused = 0;
 }
 
+/** @brief Handle reset-style gameplay commands and report which action actually fired. */
 WorldAction update_reset_from_input(
     World *world,
     const World *saved_world,
@@ -228,6 +250,7 @@ WorldAction update_reset_from_input(
     return WORLD_ACTION_NONE;
 }
 
+/** @brief Shrink the current and saved worlds around the active view and report whether it happened. */
 WorldAction update_downscale_from_input(
     World *world,
     World *saved_world,
@@ -243,6 +266,8 @@ WorldAction update_downscale_from_input(
     int offset_y = 0;
     int saved_offset_x = 0;
     int saved_offset_y = 0;
+    World resized_world = {0};
+    World resized_saved_world = {0};
 
     if (now - simulation->last_downscale_at < DOWNSCALE_CONTROL_DELAY_MS) {
         return WORLD_ACTION_NONE;
@@ -255,12 +280,49 @@ WorldAction update_downscale_from_input(
     focus_x = camera->x + (visible_width / 2);
     focus_y = camera->y + (visible_height / 2);
 
-    if (!shrink_world_to_focus(world, visible_width, visible_height, focus_x, focus_y, &offset_x, &offset_y)) {
+    if (!create_shrunk_world_copy(
+            world,
+            &resized_world,
+            visible_width,
+            visible_height,
+            focus_x,
+            focus_y,
+            &offset_x,
+            &offset_y)) {
         return WORLD_ACTION_NONE;
     }
 
-    if (!shrink_world_to_focus(saved_world, visible_width, visible_height, focus_x, focus_y, &saved_offset_x, &saved_offset_y)) {
+    if (!create_shrunk_world_copy(
+            saved_world,
+            &resized_saved_world,
+            visible_width,
+            visible_height,
+            focus_x,
+            focus_y,
+            &saved_offset_x,
+            &saved_offset_y)) {
+        free(resized_world.cells);
         return WORLD_ACTION_NONE;
+    }
+
+    if (saved_offset_x != offset_x || saved_offset_y != offset_y) {
+        free(resized_world.cells);
+        free(resized_saved_world.cells);
+        return WORLD_ACTION_NONE;
+    }
+
+    if (resized_world.cells != NULL) {
+        free(world->cells);
+        world->cells = resized_world.cells;
+        world->width = resized_world.width;
+        world->height = resized_world.height;
+    }
+
+    if (resized_saved_world.cells != NULL) {
+        free(saved_world->cells);
+        saved_world->cells = resized_saved_world.cells;
+        saved_world->width = resized_saved_world.width;
+        saved_world->height = resized_saved_world.height;
     }
 
     camera->x += offset_x;
@@ -286,6 +348,7 @@ WorldAction update_downscale_from_input(
     return WORLD_ACTION_DOWNSCALE;
 }
 
+/** @brief Toggle the paused state and restart the simulation timer when unpausing. */
 void update_pause_from_input(Simulation *simulation) {
     DWORD now = GetTickCount();
 
@@ -302,6 +365,7 @@ void update_pause_from_input(Simulation *simulation) {
     }
 }
 
+/** @brief Clear the editable interior when the clear hotkey cooldown allows it. */
 void update_clear_from_input(World *world, Simulation *simulation) {
     DWORD now = GetTickCount();
 
@@ -315,6 +379,7 @@ void update_clear_from_input(World *world, Simulation *simulation) {
     }
 }
 
+/** @brief Seed a chosen map, copy it into the saved snapshot, and initialize edit-mode state. */
 void enter_edit_mode(
     World *world,
     World *saved_world,
@@ -334,6 +399,7 @@ void enter_edit_mode(
     simulation->paused = 1;
 }
 
+/** @brief Capture the current edited world as the reset target for the upcoming run. */
 void capture_run_start(World *saved_world, const World *world, Simulation *simulation) {
     if (resize_world_to_match(saved_world, world)) {
         copy_world_interior(saved_world, world);
@@ -343,6 +409,7 @@ void capture_run_start(World *saved_world, const World *world, Simulation *simul
     simulation->paused = 0;
 }
 
+/** @brief Toggle the HUD visibility flag when the H-key cooldown allows it. */
 void update_hud_toggle_from_input(int *show_hud, DWORD *last_hud_toggle_at) {
     DWORD now = GetTickCount();
 
@@ -356,6 +423,7 @@ void update_hud_toggle_from_input(int *show_hud, DWORD *last_hud_toggle_at) {
     }
 }
 
+/** @brief Toggle the minimap visibility flag when the M-key cooldown allows it. */
 void update_minimap_toggle_from_input(int *show_minimap, DWORD *last_minimap_toggle_at) {
     DWORD now = GetTickCount();
 
@@ -369,6 +437,7 @@ void update_minimap_toggle_from_input(int *show_minimap, DWORD *last_minimap_tog
     }
 }
 
+/** @brief Move a menu selection up or down with wrapping behavior at the ends. */
 void update_menu_selection(int *selected_index, int option_count, DWORD *last_move_at) {
     DWORD now = GetTickCount();
 
@@ -391,6 +460,7 @@ void update_menu_selection(int *selected_index, int option_count, DWORD *last_mo
     }
 }
 
+/** @brief Return whether Enter is currently being held down. */
 int enter_pressed(void) {
     return (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
 }

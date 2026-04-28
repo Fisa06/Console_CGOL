@@ -6,6 +6,7 @@
 #include "render.h"
 #include "world.h"
 
+/** @brief Return the number of character cells that lie on the perimeter of a rectangular frame. */
 int get_perimeter_length(short visible_width, short visible_height) {
     if (visible_width <= 0 || visible_height <= 0) {
         return 0;
@@ -26,6 +27,7 @@ int get_perimeter_length(short visible_width, short visible_height) {
     return (visible_width * 2) + ((visible_height - 2) * 2);
 }
 
+/** @brief Release the cached ring characters used by a reusable border animation. */
 void free_border_animation(BorderAnimation *animation) {
     free(animation->ring_chars);
     animation->ring_chars = NULL;
@@ -33,6 +35,7 @@ void free_border_animation(BorderAnimation *animation) {
     animation->active = 0;
 }
 
+/** @brief Start or restart a rotating border animation for the current visible frame size. */
 int start_border_animation(
     BorderAnimation *animation,
     short visible_width,
@@ -106,6 +109,7 @@ static void write_edge_cell(char *frame, short visible_width, short visible_heig
     frame[y * visible_width + x] = value;
 }
 
+/** @brief Draw the current rotated border characters over the frame and expire one-shot animations when done. */
 void overlay_border_animation(
     char *frame,
     short visible_width,
@@ -131,6 +135,7 @@ void overlay_border_animation(
     }
 }
 
+/** @brief Draw one text string directly into the frame buffer with clipping at the frame edges. */
 void draw_text(char *frame, short frame_width, short frame_height, int x, int y, const char *text) {
     int length;
 
@@ -148,6 +153,7 @@ void draw_text(char *frame, short frame_width, short frame_height, int x, int y,
     }
 }
 
+/** @brief Fill a rectangular region of the frame buffer with a single repeated character. */
 void fill_rect(char *frame, short frame_width, short frame_height, int x, int y, int width, int height, char fill) {
     for (int row = 0; row < height; ++row) {
         int draw_y = y + row;
@@ -168,6 +174,7 @@ void fill_rect(char *frame, short frame_width, short frame_height, int x, int y,
     }
 }
 
+/** @brief Draw a simple ASCII box using vertical bars and underscore borders. */
 void draw_box(char *frame, short frame_width, short frame_height, int x, int y, int width, int height) {
     if (width < 2 || height < 2) {
         return;
@@ -202,6 +209,7 @@ void draw_box(char *frame, short frame_width, short frame_height, int x, int y, 
     }
 }
 
+/** @brief Draw a timed action-status popup near the bottom-center of the current frame. */
 void draw_action_message_overlay(char *frame, short frame_width, short frame_height, const char *message) {
     int message_width;
     int panel_width;
@@ -233,6 +241,7 @@ void draw_action_message_overlay(char *frame, short frame_width, short frame_hei
     draw_text(frame, frame_width, frame_height, panel_x + 2, panel_y + 1, message);
 }
 
+/** @brief Draw a group of centered text lines starting at the requested top row. */
 void draw_centered_lines(
     char *frame,
     short frame_width,
@@ -350,6 +359,7 @@ static void draw_minimap_overlay(
     }
 }
 
+/** @brief Render the visible world into the frame, including optional cursor preview blocks for scaled views. */
 void render_world_frame(
     char *frame,
     short visible_width,
@@ -431,6 +441,7 @@ void render_world_frame(
     }
 }
 
+/** @brief Move the frame buffer into the real console output buffer in one write call. */
 void present_frame(HANDLE console, const char *frame, short visible_width, short visible_height) {
     COORD origin = {0, 0};
     DWORD written = 0;
@@ -440,6 +451,7 @@ void present_frame(HANDLE console, const char *frame, short visible_width, short
     WriteConsoleOutputCharacterA(console, frame, (DWORD)frame_cells, origin, &written);
 }
 
+/** @brief Build the main menu or preset chooser screen into a fresh frame buffer. */
 void build_menu_frame(
     char *frame,
     short visible_width,
@@ -481,6 +493,7 @@ void build_menu_frame(
     overlay_border_animation(frame, visible_width, visible_height, animation);
 }
 
+/** @brief Render a built menu frame immediately to the console. */
 void render_menu_screen(
     HANDLE console,
     short visible_width,
@@ -503,6 +516,7 @@ void render_menu_screen(
     free(frame);
 }
 
+/** @brief Build the edit-mode screen including the world, overlays, and optional popups. */
 void build_edit_frame(
     char *frame,
     short visible_width,
@@ -555,6 +569,7 @@ void build_edit_frame(
     overlay_border_animation(frame, visible_width, visible_height, animation);
 }
 
+/** @brief Render the complete edit-mode frame immediately to the console. */
 void render_edit_screen(
     HANDLE console,
     short visible_width,
@@ -591,6 +606,7 @@ void render_edit_screen(
     free(frame);
 }
 
+/** @brief Build the running simulation screen including the world, overlays, and optional popups. */
 void build_running_frame(
     char *frame,
     short visible_width,
@@ -638,6 +654,7 @@ void build_running_frame(
     overlay_border_animation(frame, visible_width, visible_height, animation);
 }
 
+/** @brief Render the complete running-mode frame immediately to the console. */
 void render_running_screen(
     HANDLE console,
     short visible_width,
@@ -672,6 +689,7 @@ void render_running_screen(
     free(frame);
 }
 
+/** @brief Build the help/instructions screen into a blank frame buffer. */
 void build_help_frame(
     char *frame,
     short visible_width,
@@ -728,6 +746,7 @@ void build_help_frame(
     overlay_border_animation(frame, visible_width, visible_height, animation);
 }
 
+/** @brief Render the dedicated help screen immediately to the console. */
 void render_help_screen(
     HANDLE console,
     short visible_width,
@@ -746,6 +765,7 @@ void render_help_screen(
     free(frame);
 }
 
+/** @brief Paint one frame of the old experimental drip transition over an existing frame buffer. */
 void overlay_screen_transition_frame(
     char *frame,
     short visible_width,

@@ -60,6 +60,7 @@ static int clamp_int(int value, int minimum, int maximum) {
     return value;
 }
 
+/** @brief Return the editor brush definition for the requested pattern index with fallback to the cursor tool. */
 const PatternDef *get_edit_pattern(int pattern_index) {
     if (pattern_index < 0 || pattern_index >= EDIT_PATTERN_COUNT) {
         return &EDIT_PATTERNS[0];
@@ -68,10 +69,12 @@ const PatternDef *get_edit_pattern(int pattern_index) {
     return &EDIT_PATTERNS[pattern_index];
 }
 
+/** @brief Return how many named preset maps are available in the built-in preset registry. */
 int get_pregen_map_option_count(void) {
     return (int)(sizeof(PREGEN_MAP_OPTIONS) / sizeof(PREGEN_MAP_OPTIONS[0]));
 }
 
+/** @brief Return the display name for one preset entry, falling back safely for invalid indices. */
 const char *get_pregen_map_option_name(int option_index) {
     if (option_index < 0 || option_index >= get_pregen_map_option_count()) {
         return "Unknown";
@@ -80,6 +83,7 @@ const char *get_pregen_map_option_name(int option_index) {
     return PREGEN_MAP_OPTIONS[option_index].name;
 }
 
+/** @brief Return the map seed enum for one preset entry, falling back to the demo map when needed. */
 MapSeedType get_pregen_map_option_seed(int option_index) {
     if (option_index < 0 || option_index >= get_pregen_map_option_count()) {
         return MAP_SEED_DEMO;
@@ -88,6 +92,7 @@ MapSeedType get_pregen_map_option_seed(int option_index) {
     return PREGEN_MAP_OPTIONS[option_index].seed;
 }
 
+/** @brief Paint the outer frame of the world with the dedicated non-simulated border character. */
 void apply_world_border(World *world) {
     if (world->cells == NULL || world->width <= 0 || world->height <= 0) {
         return;
@@ -104,6 +109,7 @@ void apply_world_border(World *world) {
     }
 }
 
+/** @brief Fill every world cell with the requested character value. */
 void clear_world(World *world, char fill) {
     if (world->cells == NULL) {
         return;
@@ -112,6 +118,7 @@ void clear_world(World *world, char fill) {
     memset(world->cells, fill, (size_t)world->width * (size_t)world->height);
 }
 
+/** @brief Set a single cell if the target coordinates are inside the current world bounds. */
 void set_cell(World *world, int x, int y, char value) {
     if (x < 0 || x >= world->width || y < 0 || y >= world->height) {
         return;
@@ -120,6 +127,7 @@ void set_cell(World *world, int x, int y, char value) {
     world->cells[y * world->width + x] = value;
 }
 
+/** @brief Toggle one interior cell between alive and dead without touching the border. */
 void toggle_edit_cell(World *world, int x, int y) {
     char *cell;
 
@@ -131,6 +139,7 @@ void toggle_edit_cell(World *world, int x, int y) {
     *cell = (*cell == LIVE_CELL) ? DEAD_CELL : LIVE_CELL;
 }
 
+/** @brief Copy only the editable interior so the destination keeps a fresh clean border. */
 void copy_world_interior(World *destination, const World *source) {
     int copy_width;
     int copy_height;
@@ -153,6 +162,7 @@ void copy_world_interior(World *destination, const World *source) {
     apply_world_border(destination);
 }
 
+/** @brief Allocate a brand-new world buffer and initialize it to dead cells plus a border. */
 int create_world(World *world, int width, int height) {
     int cell_count = width * height;
 
@@ -172,6 +182,7 @@ int create_world(World *world, int width, int height) {
     return 1;
 }
 
+/** @brief Grow the world to the required capacity and keep the old interior centered in the larger buffer. */
 int ensure_world_capacity_with_offset(World *world, int visible_width, int visible_height, int *offset_x, int *offset_y) {
     int old_width = world->width;
     int old_height = world->height;
@@ -242,12 +253,15 @@ int ensure_world_capacity_with_offset(World *world, int visible_width, int visib
     return 1;
 }
 
+/** @brief Grow the world buffer when needed and ignore the exact centering offset. */
 int ensure_world_capacity(World *world, int visible_width, int visible_height) {
     return ensure_world_capacity_with_offset(world, visible_width, visible_height, NULL, NULL);
 }
 
-int shrink_world_to_focus(
-    World *world,
+/** @brief Build a shrunken world copy around the requested focus point without mutating the source. */
+int create_shrunk_world_copy(
+    const World *source,
+    World *destination,
     int visible_width,
     int visible_height,
     int focus_x,
@@ -259,6 +273,10 @@ int shrink_world_to_focus(
     int source_left;
     int source_top;
     char *resized_cells;
+
+    destination->cells = NULL;
+    destination->width = 0;
+    destination->height = 0;
 
     if (offset_x != NULL) {
         *offset_x = 0;
@@ -275,19 +293,19 @@ int shrink_world_to_focus(
         target_height = MIN_WORLD_HEIGHT;
     }
 
-    if (target_width >= world->width && target_height >= world->height) {
+    if (target_width >= source->width && target_height >= source->height) {
         return 1;
     }
 
-    if (target_width > world->width) {
-        target_width = world->width;
+    if (target_width > source->width) {
+        target_width = source->width;
     }
-    if (target_height > world->height) {
-        target_height = world->height;
+    if (target_height > source->height) {
+        target_height = source->height;
     }
 
-    source_left = clamp_int(focus_x - (target_width / 2), 0, world->width - target_width);
-    source_top = clamp_int(focus_y - (target_height / 2), 0, world->height - target_height);
+    source_left = clamp_int(focus_x - (target_width / 2), 0, source->width - target_width);
+    source_top = clamp_int(focus_y - (target_height / 2), 0, source->height - target_height);
 
     resized_cells = (char *)malloc((size_t)target_width * (size_t)target_height);
     if (resized_cells == NULL) {
@@ -301,18 +319,17 @@ int shrink_world_to_focus(
             int old_x = source_left + x;
             int old_y = source_top + y;
 
-            if (old_x > 0 && old_x < world->width - 1 &&
-                old_y > 0 && old_y < world->height - 1) {
-                resized_cells[y * target_width + x] = world->cells[old_y * world->width + old_x];
+            if (old_x > 0 && old_x < source->width - 1 &&
+                old_y > 0 && old_y < source->height - 1) {
+                resized_cells[y * target_width + x] = source->cells[old_y * source->width + old_x];
             }
         }
     }
 
-    free(world->cells);
-    world->cells = resized_cells;
-    world->width = target_width;
-    world->height = target_height;
-    apply_world_border(world);
+    destination->cells = resized_cells;
+    destination->width = target_width;
+    destination->height = target_height;
+    apply_world_border(destination);
 
     if (offset_x != NULL) {
         *offset_x = -source_left;
@@ -324,6 +341,41 @@ int shrink_world_to_focus(
     return 1;
 }
 
+/** @brief Shrink a world around a focus point to the current target capacity derived from the viewport size. */
+int shrink_world_to_focus(
+    World *world,
+    int visible_width,
+    int visible_height,
+    int focus_x,
+    int focus_y,
+    int *offset_x,
+    int *offset_y) {
+    World resized_world = {0};
+
+    if (!create_shrunk_world_copy(
+            world,
+            &resized_world,
+            visible_width,
+            visible_height,
+            focus_x,
+            focus_y,
+            offset_x,
+            offset_y)) {
+        return 0;
+    }
+
+    if (resized_world.cells == NULL) {
+        return 1;
+    }
+
+    free(world->cells);
+    world->cells = resized_world.cells;
+    world->width = resized_world.width;
+    world->height = resized_world.height;
+    return 1;
+}
+
+/** @brief Resize one world buffer to exactly match another world's dimensions. */
 int resize_world_to_match(World *destination, const World *source) {
     char *cells;
 
@@ -343,6 +395,7 @@ int resize_world_to_match(World *destination, const World *source) {
     return 1;
 }
 
+/** @brief Stamp a multi-line ASCII life pattern into the world using '#' as the live-cell marker. */
 void stamp_pattern(World *world, int origin_x, int origin_y, const char *const pattern[], int pattern_height) {
     for (int y = 0; y < pattern_height; ++y) {
         int pattern_width = (int)strlen(pattern[y]);
@@ -355,6 +408,7 @@ void stamp_pattern(World *world, int origin_x, int origin_y, const char *const p
     }
 }
 
+/** @brief Apply the currently selected editor tool, including the single-cell toggle cursor mode. */
 void stamp_edit_pattern(World *world, int origin_x, int origin_y, int pattern_index) {
     const PatternDef *pattern = get_edit_pattern(pattern_index);
 
@@ -381,6 +435,7 @@ static void seed_single_centered_pattern(
     apply_world_border(world);
 }
 
+/** @brief Seed the default demonstration map made from a few classic small Conway patterns. */
 void seed_demo_patterns(World *world) {
     static const char *glider[] = {
         ".#.",
@@ -411,6 +466,7 @@ void seed_demo_patterns(World *world) {
     apply_world_border(world);
 }
 
+/** @brief Fill the interior with a random alive/dead distribution while preserving the border. */
 void seed_random_map(World *world) {
     clear_world(world, DEAD_CELL);
 
@@ -423,11 +479,13 @@ void seed_random_map(World *world) {
     apply_world_border(world);
 }
 
+/** @brief Clear all editable cells back to dead while keeping the border intact. */
 void clear_map_interior(World *world) {
     clear_world(world, DEAD_CELL);
     apply_world_border(world);
 }
 
+/** @brief Seed a row of gliders across the map to create a moving-lane preset. */
 void seed_glider_lane(World *world) {
     static const char *glider[] = {
         ".#.",
@@ -445,6 +503,7 @@ void seed_glider_lane(World *world) {
     apply_world_border(world);
 }
 
+/** @brief Seed several oscillator families spread around the map. */
 void seed_oscillator_garden(World *world) {
     static const char *blinker[] = {
         "###"
@@ -475,6 +534,7 @@ void seed_oscillator_garden(World *world) {
     apply_world_border(world);
 }
 
+/** @brief Seed the lexicon pulsar preset centered in the current world. */
 void seed_pulsar(World *world) {
     static const char *pulsar[] = {
         "..###...###..",
@@ -495,6 +555,7 @@ void seed_pulsar(World *world) {
     seed_single_centered_pattern(world, pulsar, 13);
 }
 
+/** @brief Seed the lexicon pentadecathlon preset centered in the current world. */
 void seed_pentadecathlon(World *world) {
     static const char *pentadecathlon[] = {
         "..#....#..",
@@ -505,6 +566,7 @@ void seed_pentadecathlon(World *world) {
     seed_single_centered_pattern(world, pentadecathlon, 3);
 }
 
+/** @brief Seed the lexicon century preset centered in the current world. */
 void seed_century(World *world) {
     static const char *century[] = {
         "..##",
@@ -515,6 +577,7 @@ void seed_century(World *world) {
     seed_single_centered_pattern(world, century, 3);
 }
 
+/** @brief Seed the lexicon acorn preset centered in the current world. */
 void seed_acorn(World *world) {
     static const char *acorn[] = {
         ".#.....",
@@ -525,6 +588,7 @@ void seed_acorn(World *world) {
     seed_single_centered_pattern(world, acorn, 3);
 }
 
+/** @brief Seed the lexicon R-pentomino preset centered in the current world. */
 void seed_r_pentomino(World *world) {
     static const char *r_pentomino[] = {
         ".##",
@@ -535,6 +599,7 @@ void seed_r_pentomino(World *world) {
     seed_single_centered_pattern(world, r_pentomino, 3);
 }
 
+/** @brief Seed the lexicon Gosper glider gun preset centered in the current world. */
 void seed_gosper_glider_gun(World *world) {
     static const char *gosper_glider_gun[] = {
         "........................#...........",
@@ -551,6 +616,7 @@ void seed_gosper_glider_gun(World *world) {
     seed_single_centered_pattern(world, gosper_glider_gun, 9);
 }
 
+/** @brief Seed the lexicon B-heptomino preset centered in the current world. */
 void seed_b_heptomino(World *world) {
     static const char *b_heptomino[] = {
         "#.##",
@@ -561,6 +627,7 @@ void seed_b_heptomino(World *world) {
     seed_single_centered_pattern(world, b_heptomino, 3);
 }
 
+/** @brief Seed the lexicon pi-heptomino preset centered in the current world. */
 void seed_pi_heptomino(World *world) {
     static const char *pi_heptomino[] = {
         "###",
@@ -571,6 +638,7 @@ void seed_pi_heptomino(World *world) {
     seed_single_centered_pattern(world, pi_heptomino, 3);
 }
 
+/** @brief Seed the lexicon C-heptomino preset centered in the current world. */
 void seed_c_heptomino(World *world) {
     static const char *c_heptomino[] = {
         ".###",
@@ -581,6 +649,7 @@ void seed_c_heptomino(World *world) {
     seed_single_centered_pattern(world, c_heptomino, 3);
 }
 
+/** @brief Seed the lexicon X-pentomino preset centered in the current world. */
 void seed_x_pentomino(World *world) {
     static const char *x_pentomino[] = {
         ".#.",
@@ -591,6 +660,7 @@ void seed_x_pentomino(World *world) {
     seed_single_centered_pattern(world, x_pentomino, 3);
 }
 
+/** @brief Dispatch the selected preset seed function for one requested map type. */
 void seed_map(World *world, MapSeedType map_seed) {
     switch (map_seed) {
         case MAP_SEED_RANDOM:

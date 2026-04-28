@@ -51,6 +51,17 @@ int shrink_world_to_focus(
     int *offset_x,
     int *offset_y);
 
+/** @brief Build a shrunken copy of one world around a focused area without modifying the source world. */
+int create_shrunk_world_copy(
+    const World *source,
+    World *destination,
+    int visible_width,
+    int visible_height,
+    int focus_x,
+    int focus_y,
+    int *offset_x,
+    int *offset_y);
+
 /** @brief Resize one world to exactly match another world. */
 int resize_world_to_match(World *destination, const World *source);
 

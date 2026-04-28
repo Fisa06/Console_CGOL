@@ -379,7 +379,7 @@ static void run_pregen_menu(
 }
 
 /** @brief Run one frame of editor input and rendering. */
-static void run_edit_mode(
+static int run_edit_mode(
     HANDLE console,
     const ConsoleSize *console_size,
     short world_view_width,
@@ -400,6 +400,7 @@ static void run_edit_mode(
     int should_render,
     BorderAnimation *game_animation) {
     int downscale_changed;
+    int did_render = 0;
     WorldAction reset_action;
     const char *action_text;
 
@@ -462,7 +463,10 @@ static void run_edit_mode(
             get_visible_action_message(action_message),
             render_scale,
             game_animation);
+        did_render = 1;
     }
+
+    return did_render;
 }
 
 /** @brief Run one frame of the live simulation. */
@@ -485,11 +489,14 @@ static int run_running_mode(
     DWORD *last_minimap_toggle_at,
     ActionMessage *action_message,
     int should_render,
+    int *did_render,
     BorderAnimation *game_animation) {
     int downscale_changed;
     WorldAction reset_action;
     const char *action_text;
     DWORD previous_delay = simulation->step_delay_ms;
+
+    *did_render = 0;
 
     update_speed_from_input(simulation);
     if (simulation->step_delay_ms != previous_delay) {
@@ -550,6 +557,7 @@ static int run_running_mode(
             get_visible_action_message(action_message),
             render_scale,
             game_animation);
+        *did_render = 1;
     }
     return 1;
 }
@@ -627,6 +635,7 @@ int main(void) {
         int console_size_changed;
         int force_render;
         int should_render_gameplay;
+        int did_render = 0;
         DWORD render_interval_ms;
 
         if (!get_console_size(console, &console_size)) {
@@ -750,7 +759,7 @@ int main(void) {
                 break;
 
             case APP_STATE_EDIT:
-                run_edit_mode(
+                did_render = run_edit_mode(
                     console,
                     &console_size,
                     world_view_width,
@@ -770,7 +779,7 @@ int main(void) {
                     &action_message,
                     should_render_gameplay,
                     &game_animation);
-                if (should_render_gameplay) {
+                if (did_render) {
                     last_game_render_at = GetTickCount();
                 }
                 break;
@@ -795,12 +804,13 @@ int main(void) {
                         &last_minimap_toggle_at,
                         &action_message,
                         should_render_gameplay,
+                        &did_render,
                         &game_animation)) {
                     fprintf(stderr, "Failed to advance the simulation.\n");
                     cleanup(&world, &saved_world, &game_animation, &menu_animation);
                     return 1;
                 }
-                if (should_render_gameplay) {
+                if (did_render) {
                     last_game_render_at = GetTickCount();
                 }
                 break;

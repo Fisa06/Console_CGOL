@@ -1,13 +1,13 @@
 #ifndef APP_CONFIG_H
 #define APP_CONFIG_H
 
-#define WORLD_SCALE_FACTOR 5
+#define WORLD_SCALE_FACTOR 2
 #define MIN_WORLD_WIDTH 120
 #define MIN_WORLD_HEIGHT 60
 #define RANDOM_FILL_PERCENT 38
 
-#define LIVE_CELL '#'
-#define DEAD_CELL '.'
+#define LIVE_CELL ((char)223)//'#'
+#define DEAD_CELL ' '
 #define BORDER_CELL '@'
 #define CURSOR_ON_CHAR 'X'
 
