@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional release tag. If empty, the workflow uses windows-<run number>."
+        description: "Optional release tag. If empty, the workflow uses console-cgol-windows-build-<run number>."
         required: false
         type: string
       prerelease:
@@ -24,20 +24,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-release:
-    name: Build and publish Windows binary
+  build-windows:
+    name: Build Windows ${{ matrix.display_arch }}
     runs-on: windows-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - display_arch: x64
+            cmake_arch: x64
+            asset_arch: Windows_x64
+            run_tests: true
+          - display_arch: x86
+            cmake_arch: Win32
+            asset_arch: Windows_x86
+            run_tests: true
+          - display_arch: ARM64
+            cmake_arch: ARM64
+            asset_arch: Windows_ARM64
+            run_tests: false
 
     defaults:
       run:
         shell: pwsh
 
     env:
-      BUILD_DIR: build
+      BUILD_DIR: build-${{ matrix.display_arch }}
       BUILD_CONFIG: Release
       EXE_NAME: Console_CGOL.exe
-      RELEASE_EXE_NAME: Console_CGOL_Windows_x64.exe
-      RELEASE_ZIP_NAME: Console_CGOL_Windows_x64.zip
+      RELEASE_EXE_NAME: Console_CGOL_${{ matrix.asset_arch }}.exe
+      RELEASE_ZIP_NAME: Console_CGOL_${{ matrix.asset_arch }}.zip
 
     steps:
       - name: Checkout repository
@@ -49,13 +66,18 @@ jobs:
           -S .
           -B $env:BUILD_DIR
           -G "Visual Studio 17 2022"
-          -A x64
+          -A ${{ matrix.cmake_arch }}
 
       - name: Build release executable
         run: cmake --build $env:BUILD_DIR --config $env:BUILD_CONFIG --parallel
 
       - name: Run tests
+        if: matrix.run_tests
         run: ctest --test-dir $env:BUILD_DIR --build-config $env:BUILD_CONFIG --output-on-failure
+
+      - name: Skip tests for ARM64 cross-build
+        if: ${{ !matrix.run_tests }}
+        run: Write-Host "Skipping tests for ${{ matrix.display_arch }} because the GitHub runner cannot execute this cross-compiled binary."
 
       - name: Prepare release files
         run: |
@@ -72,6 +94,32 @@ jobs:
           Copy-Item -LiteralPath $builtExe -Destination $releaseExe -Force
           Compress-Archive -Path $releaseExe -DestinationPath $releaseZip -Force
 
+      - name: Upload Windows ${{ matrix.display_arch }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Console_CGOL_${{ matrix.asset_arch }}
+          path: |
+            dist/${{ env.RELEASE_EXE_NAME }}
+            dist/${{ env.RELEASE_ZIP_NAME }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: windows-latest
+    needs: build-windows
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Download Windows build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Console_CGOL_Windows_*
+          path: release-assets
+          merge-multiple: true
+
       - name: Compute release metadata
         id: release_meta
         run: |
@@ -79,9 +127,11 @@ jobs:
           $manualPrerelease = "${{ github.event.inputs.prerelease }}"
 
           if ([string]::IsNullOrWhiteSpace($manualTag)) {
-            $tag = "windows-${{ github.run_number }}"
+            $tag = "console-cgol-windows-build-${{ github.run_number }}"
+            $title = "Console CGOL Windows Build #${{ github.run_number }}"
           } else {
             $tag = $manualTag.Trim()
+            $title = "Console CGOL Windows $tag"
           }
 
           if ([string]::IsNullOrWhiteSpace($manualPrerelease)) {
@@ -91,17 +141,11 @@ jobs:
           }
 
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          "title=Windows build $tag" >> $env:GITHUB_OUTPUT
+          "title=$title" >> $env:GITHUB_OUTPUT
           "prerelease=$prerelease" >> $env:GITHUB_OUTPUT
 
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Console_CGOL_Windows_x64
-          path: |
-            dist/${{ env.RELEASE_EXE_NAME }}
-            dist/${{ env.RELEASE_ZIP_NAME }}
-          if-no-files-found: error
+      - name: List release assets
+        run: Get-ChildItem -LiteralPath release-assets -File | Format-Table Name, Length
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
@@ -113,5 +157,4 @@ jobs:
           name: ${{ steps.release_meta.outputs.title }}
           prerelease: ${{ steps.release_meta.outputs.prerelease }}
           files: |
-            dist/${{ env.RELEASE_EXE_NAME }}
-            dist/${{ env.RELEASE_ZIP_NAME }}
+            release-assets/*

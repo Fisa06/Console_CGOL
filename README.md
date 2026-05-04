@@ -8,7 +8,6 @@ It started as a simple console simulation, but I gradually added a menu, a map e
 
 - [English documentation](DOKUMENTACE_EN.md)
 - [Czech documentation](DOKUMENTACE.md)
-- [Defense notes in Czech](POZNAMKY_K_OBHAJOBE.md)
 - [GitHub Actions Windows release workflow](.github/workflows/windows-release.yml)
 - [Source entry point](main.c)
 - [World management module](world.c)
@@ -120,10 +119,10 @@ There is also a GitHub Actions workflow for Windows builds:
 
 - Triggered on push to `master`
 - Can also be started manually with `workflow_dispatch`
-- Builds on `windows-latest`
-- Runs tests
-- Uploads the `.exe` and `.zip` as workflow artifacts
-- Creates a GitHub Release with the Windows binary attached
+- Builds Windows `x64`, `x86`, and `ARM64` binaries on `windows-latest`
+- Runs tests for `x64` and `x86`
+- Uploads `.exe` and `.zip` files as workflow artifacts
+- Creates one GitHub Release with all Windows binaries attached
 
 ## Platform Notes
 
