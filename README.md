@@ -48,43 +48,6 @@ flowchart TD
     I -->|"R reset / N random / F shrink"| I
 ```
 
-## Project Map
-
-```mermaid
-mindmap
-  root((Console CGOL))
-    Core
-      main.c
-      app_types.h
-      app_config.h
-    World
-      world.c
-      dynamic allocation
-      map resizing
-      pattern seeding
-    Simulation
-      simulation.c
-      Conway rules
-      speed control
-      reset state
-    Console
-      console_controls.c
-      Windows API
-      keyboard input
-      font zoom
-    Rendering
-      render.c
-      frame buffer
-      HUD
-      minimap
-    Tests
-      tests/test_world.c
-    Docs
-      DOKUMENTACE.md
-      DOKUMENTACE_EN.md
-      POZNAMKY_K_OBHAJOBE.md
-```
-
 ## Controls Overview
 
 ### Menu
