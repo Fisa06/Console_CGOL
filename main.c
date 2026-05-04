@@ -23,19 +23,34 @@ typedef struct {
     DWORD expires_at;
 } ActionMessage;
 
-/** @brief Store one temporary on-screen action message with automatic expiration. */
+/**
+ * @brief Store one temporary on-screen action message with automatic expiration.
+ *
+ * The render layer reads this structure every frame and automatically stops
+ * drawing it after `ACTION_MESSAGE_DURATION_MS`.
+ */
 static void show_action_message(ActionMessage *message, const char *text) {
     snprintf(message->text, sizeof(message->text), "%s", text);
     message->expires_at = GetTickCount() + ACTION_MESSAGE_DURATION_MS;
 }
 
-/** @brief Store one formatted temporary on-screen action message with automatic expiration. */
+/**
+ * @brief Store one formatted temporary action message containing a millisecond value.
+ *
+ * Used for simulation speed feedback, for example after Q/E changes the step
+ * delay.
+ */
 static void show_action_message_format(ActionMessage *message, const char *prefix, DWORD value_ms) {
     snprintf(message->text, sizeof(message->text), "%s %lums", prefix, (unsigned long)value_ms);
     message->expires_at = GetTickCount() + ACTION_MESSAGE_DURATION_MS;
 }
 
-/** @brief Return the currently visible action message text or NULL if it already expired. */
+/**
+ * @brief Return the currently visible action message text.
+ *
+ * The function also clears expired messages, so callers can pass the result
+ * directly to the render function without managing expiration separately.
+ */
 static const char *get_visible_action_message(ActionMessage *message) {
     if (message->text[0] == '\0') {
         return NULL;
@@ -50,7 +65,12 @@ static const char *get_visible_action_message(ActionMessage *message) {
     return message->text;
 }
 
-/** @brief Convert a world action into a short user-facing popup caption. */
+/**
+ * @brief Convert a world action into a short user-facing popup caption.
+ *
+ * Input-handling functions return enum values instead of UI strings. Keeping
+ * the conversion here avoids mixing rendering text into simulation code.
+ */
 static const char *get_world_action_message(WorldAction action) {
     switch (action) {
         case WORLD_ACTION_RESET:
@@ -65,15 +85,25 @@ static const char *get_world_action_message(WorldAction action) {
     }
 }
 
-/** @brief Release all runtime-owned buffers before exiting. */
+/**
+ * @brief Release all runtime-owned buffers before exiting.
+ *
+ * This is called on normal exit and on fatal allocation/render-step errors.
+ */
 static void cleanup(World *world, World *saved_world, BorderAnimation *game_animation, BorderAnimation *menu_animation) {
-    free(world->cells);
-    free(saved_world->cells);
+    free_world(world);
+    free_world(saved_world);
     free_border_animation(game_animation);
     free_border_animation(menu_animation);
 }
 
-/** @brief Allocate the main and saved world buffers for the current console size. */
+/**
+ * @brief Allocate the main and saved world buffers for the current console size.
+ *
+ * The initial map is at least `MIN_WORLD_WIDTH` by `MIN_WORLD_HEIGHT`, but it
+ * grows with the console size using `WORLD_SCALE_FACTOR` so the camera has room
+ * to move beyond the visible screen.
+ */
 static int initialize_worlds(World *world, World *saved_world, const ConsoleSize *console_size) {
     int initial_width =
         console_size->width * WORLD_SCALE_FACTOR > MIN_WORLD_WIDTH
@@ -89,15 +119,20 @@ static int initialize_worlds(World *world, World *saved_world, const ConsoleSize
     }
 
     if (!create_world(saved_world, initial_width, initial_height)) {
-        free(world->cells);
-        world->cells = NULL;
+        free_world(world);
         return 0;
     }
 
     return 1;
 }
 
-/** @brief Initialize the simulation timing defaults used by the app. */
+/**
+ * @brief Initialize the simulation timing defaults used by the app.
+ *
+ * The simulation starts paused because the user first enters edit mode. All
+ * cooldown timestamps are set to the current tick so held keys do not trigger
+ * immediately during startup.
+ */
 static void initialize_simulation(Simulation *simulation) {
     simulation->step_delay_ms = INITIAL_SIMULATION_DELAY_MS;
     simulation->last_step_at = GetTickCount();
@@ -109,7 +144,13 @@ static void initialize_simulation(Simulation *simulation) {
     simulation->paused = 1;
 }
 
-/** @brief Recreate any animations or view adjustments needed after a console resize. */
+/**
+ * @brief Recreate animations and preserve view position after a console resize.
+ *
+ * When the backing world grows, existing cells are shifted toward the new
+ * center. The same offsets are applied to the camera and edit cursor so the
+ * visible content does not jump unexpectedly.
+ */
 static void handle_resize(
     const ConsoleSize *console_size,
     short world_view_width,
@@ -152,22 +193,16 @@ static void handle_resize(
     edit_cursor->x += offset_x;
     edit_cursor->y += offset_y;
     clamp_camera(camera, world, world_view_width, world_view_height);
-    if (edit_cursor->x < 1) {
-        edit_cursor->x = 1;
-    }
-    if (edit_cursor->x > world->width - 2) {
-        edit_cursor->x = world->width - 2;
-    }
-    if (edit_cursor->y < 1) {
-        edit_cursor->y = 1;
-    }
-    if (edit_cursor->y > world->height - 2) {
-        edit_cursor->y = world->height - 2;
-    }
+    clamp_edit_cursor(edit_cursor, world);
     *previous_size = *console_size;
 }
 
-/** @brief Seed one map selection and immediately enter edit mode. */
+/**
+ * @brief Seed one map selection and immediately enter edit mode.
+ *
+ * This small wrapper keeps all menu paths consistent: Start Game, Random Map
+ * Gen, and Maps all go through the same editor initialization.
+ */
 static void open_editor_with_seed(
     World *world,
     World *saved_world,
@@ -190,7 +225,13 @@ static void open_editor_with_seed(
     *app_state = APP_STATE_EDIT;
 }
 
-/** @brief Ensure both world buffers are large enough for the current console size. */
+/**
+ * @brief Ensure both live and saved world buffers fit the current viewport.
+ *
+ * The live world offset is returned to the caller because the camera and cursor
+ * track live content. The saved world is resized in parallel so R still restores
+ * a map with matching dimensions.
+ */
 static int resize_world_buffers(
     World *world,
     World *saved_world,
@@ -217,7 +258,12 @@ static int resize_world_buffers(
     return 1;
 }
 
-/** @brief Compute how often gameplay frames should be redrawn for the current zoom scale. */
+/**
+ * @brief Compute how often gameplay frames should be redrawn for the current zoom scale.
+ *
+ * Rendering very large zoomed-out views is more expensive, so larger render
+ * scales get a slightly longer redraw interval to keep the app responsive.
+ */
 static DWORD get_render_interval_ms(int render_scale) {
     if (render_scale < 1) {
         render_scale = 1;
@@ -226,7 +272,12 @@ static DWORD get_render_interval_ms(int render_scale) {
     return BASE_RENDER_DELAY_MS + (DWORD)(render_scale - 1) * RENDER_DELAY_PER_SCALE_MS;
 }
 
-/** @brief Render and handle the main menu screen. */
+/**
+ * @brief Handle one main-menu frame.
+ *
+ * Reads menu movement/Enter, changes `app_state` when an option is selected,
+ * and renders the centered menu with its animated border.
+ */
 static void run_main_menu(
     HANDLE console,
     const ConsoleSize *console_size,
@@ -276,7 +327,12 @@ static void run_main_menu(
         menu_animation);
 }
 
-/** @brief Render and handle the help screen. */
+/**
+ * @brief Handle one help-screen frame.
+ *
+ * Enter or Esc returns to the main menu. The help content itself is built by
+ * the render module.
+ */
 static void run_help_screen(
     HANDLE console,
     const ConsoleSize *console_size,
@@ -296,7 +352,12 @@ static void run_help_screen(
         menu_animation);
 }
 
-/** @brief Render and handle the pre-generated map chooser. */
+/**
+ * @brief Handle one scrollable pre-generated map chooser frame.
+ *
+ * The full map list can be longer than the visible menu. `scroll_offset` keeps
+ * the selected item inside a ten-row window.
+ */
 static void run_pregen_menu(
     HANDLE console,
     const ConsoleSize *console_size,
@@ -378,7 +439,13 @@ static void run_pregen_menu(
         menu_animation);
 }
 
-/** @brief Run one frame of editor input and rendering. */
+/**
+ * @brief Run one editor-mode frame.
+ *
+ * This function combines editor input, world actions, cursor blinking, optional
+ * overlays, and the transition into running mode. It only renders when the main
+ * loop says a redraw is needed or when a world action forces immediate feedback.
+ */
 static void run_edit_mode(
     HANDLE console,
     const ConsoleSize *console_size,
@@ -465,7 +532,13 @@ static void run_edit_mode(
     }
 }
 
-/** @brief Run one frame of the live simulation. */
+/**
+ * @brief Run one live-simulation frame.
+ *
+ * Handles speed, pause, reset/downscale, camera movement, optional Conway step,
+ * and rendering. Returning zero means the simulation could not allocate the
+ * next generation and the app should exit with an error.
+ */
 static int run_running_mode(
     HANDLE console,
     const ConsoleSize *console_size,
@@ -554,7 +627,13 @@ static int run_running_mode(
     return 1;
 }
 
-/** @brief Program entry point containing menu, edit mode, and running simulation flow. */
+/**
+ * @brief Program entry point containing menu, edit mode, and running simulation flow.
+ *
+ * The main loop continuously reads console size/font information, updates world
+ * capacity, preserves camera center through zoom/resize, dispatches the active
+ * screen, and sleeps briefly to avoid burning CPU.
+ */
 int main(void) {
     HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
     ConsoleSize console_size;

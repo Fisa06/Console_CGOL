@@ -4,7 +4,12 @@
 #include "app_config.h"
 #include "console_controls.h"
 
-/** @brief Clamp one integer between the provided minimum and maximum bounds. */
+/*
+ * Console-specific input and Windows API calls are isolated here so simulation
+ * and rendering code do not need to know virtual-key or font API details.
+ */
+
+/** @brief Clamp one short value between the provided minimum and maximum bounds. */
 static short clamp_short(short value, short minimum, short maximum) {
     if (value < minimum) {
         return minimum;
@@ -30,7 +35,12 @@ static int clamp_int(int value, int minimum, int maximum) {
     return value;
 }
 
-/** @brief Change the classic console font size to approximate a zoom step. */
+/**
+ * @brief Change the classic console font size to approximate a zoom step.
+ *
+ * Windows console zooming is really font resizing. Width and height are changed
+ * together so character cells stay reasonably proportional.
+ */
 static void adjust_console_zoom(HANDLE console, int delta) {
     CONSOLE_FONT_INFOEX font_info;
     short next_width;
@@ -133,18 +143,21 @@ void hide_cursor(HANDLE console) {
 
 void update_console_zoom_from_input(HANDLE console, DWORD *last_zoom_change_at) {
     DWORD now = GetTickCount();
+    int ctrl_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
 
     if (now - *last_zoom_change_at < ZOOM_CONTROL_DELAY_MS) {
         return;
     }
 
-    if (GetAsyncKeyState(VK_ADD) & 0x8000) {
+    if ((GetAsyncKeyState(VK_ADD) & 0x8000) ||
+        (ctrl_down && (GetAsyncKeyState(VK_OEM_PLUS) & 0x8000))) {
         adjust_console_zoom(console, 1);
         *last_zoom_change_at = now;
         return;
     }
 
-    if (GetAsyncKeyState(VK_SUBTRACT) & 0x8000) {
+    if ((GetAsyncKeyState(VK_SUBTRACT) & 0x8000) ||
+        (ctrl_down && (GetAsyncKeyState(VK_OEM_MINUS) & 0x8000))) {
         adjust_console_zoom(console, -1);
         *last_zoom_change_at = now;
     }
@@ -225,6 +238,21 @@ void reset_edit_cursor(EditCursor *cursor, const World *world) {
     cursor->selected_pattern = 0;
 }
 
+void clamp_edit_cursor(EditCursor *cursor, const World *world) {
+    if (cursor == NULL || world == NULL) {
+        return;
+    }
+
+    if (world->width < 3 || world->height < 3) {
+        cursor->x = 0;
+        cursor->y = 0;
+        return;
+    }
+
+    cursor->x = clamp_int(cursor->x, 1, world->width - 2);
+    cursor->y = clamp_int(cursor->y, 1, world->height - 2);
+}
+
 void update_cursor_blink(EditCursor *cursor) {
     DWORD now = GetTickCount();
 
@@ -263,19 +291,7 @@ void update_edit_cursor_from_input(EditCursor *cursor, const World *world) {
     }
 
     if (moved) {
-        if (cursor->x < 1) {
-            cursor->x = 1;
-        }
-        if (cursor->x > world->width - 2) {
-            cursor->x = world->width - 2;
-        }
-        if (cursor->y < 1) {
-            cursor->y = 1;
-        }
-        if (cursor->y > world->height - 2) {
-            cursor->y = world->height - 2;
-        }
-
+        clamp_edit_cursor(cursor, world);
         cursor->last_move_at = now;
         cursor->visible = 1;
         cursor->last_blink_at = now;

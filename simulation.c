@@ -8,6 +8,11 @@
 #include "simulation.h"
 #include "world.h"
 
+/*
+ * Gameplay rules and gameplay hotkeys live in this module. Rendering is kept
+ * out of this file; functions return state/actions that main.c turns into UI.
+ */
+
 void update_edit_toggle_from_input(EditCursor *cursor, World *world) {
     DWORD now = GetTickCount();
 
@@ -26,6 +31,7 @@ void update_edit_toggle_from_input(EditCursor *cursor, World *world) {
 void update_pattern_selection_from_input(EditCursor *cursor) {
     DWORD now = GetTickCount();
     int selected_pattern = -1;
+    int ctrl_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
 
     if (now - cursor->last_pattern_select_at < PATTERN_SELECT_DELAY_MS) {
         return;
@@ -33,7 +39,8 @@ void update_pattern_selection_from_input(EditCursor *cursor) {
 
     if ((GetAsyncKeyState(VK_NUMPAD0) & 0x8000) || (GetAsyncKeyState('0') & 0x8000)) {
         selected_pattern = 0;
-    } else if ((GetAsyncKeyState(VK_NUMPAD1) & 0x8000) || (GetAsyncKeyState(VK_OEM_PLUS) & 0x8000)) {
+    } else if ((GetAsyncKeyState(VK_NUMPAD1) & 0x8000) ||
+               (!ctrl_down && (GetAsyncKeyState(VK_OEM_PLUS) & 0x8000))) {
         selected_pattern = 1;
     } else if ((GetAsyncKeyState(VK_NUMPAD2) & 0x8000) || (GetAsyncKeyState('2') & 0x8000)) {
         selected_pattern = 2;
@@ -98,6 +105,10 @@ int step_simulation(World *world) {
 
     memset(next_cells, DEAD_CELL, (size_t)world->width * (size_t)world->height);
 
+    /*
+     * Skip the border and calculate into a separate buffer. Updating in place
+     * would make earlier cells influence later cells in the same generation.
+     */
     for (int y = 1; y < world->height - 1; ++y) {
         for (int x = 1; x < world->width - 1; ++x) {
             int neighbors = count_live_neighbors(world, x, y);
@@ -241,8 +252,8 @@ WorldAction update_downscale_from_input(
     int focus_y;
     int offset_x = 0;
     int offset_y = 0;
-    int saved_offset_x = 0;
-    int saved_offset_y = 0;
+    World next_world = {0};
+    World next_saved_world = {0};
 
     if (now - simulation->last_downscale_at < DOWNSCALE_CONTROL_DELAY_MS) {
         return WORLD_ACTION_NONE;
@@ -255,13 +266,23 @@ WorldAction update_downscale_from_input(
     focus_x = camera->x + (visible_width / 2);
     focus_y = camera->y + (visible_height / 2);
 
-    if (!shrink_world_to_focus(world, visible_width, visible_height, focus_x, focus_y, &offset_x, &offset_y)) {
+    /*
+     * Build both shrunken buffers before replacing either live pointer. This
+     * keeps the app in a valid old state if the second allocation fails.
+     */
+    if (!create_shrunk_world_copy(world, &next_world, visible_width, visible_height, focus_x, focus_y, &offset_x, &offset_y)) {
         return WORLD_ACTION_NONE;
     }
 
-    if (!shrink_world_to_focus(saved_world, visible_width, visible_height, focus_x, focus_y, &saved_offset_x, &saved_offset_y)) {
+    if (!create_shrunk_world_copy(saved_world, &next_saved_world, visible_width, visible_height, focus_x, focus_y, NULL, NULL)) {
+        free_world(&next_world);
         return WORLD_ACTION_NONE;
     }
+
+    free_world(world);
+    *world = next_world;
+    free_world(saved_world);
+    *saved_world = next_saved_world;
 
     camera->x += offset_x;
     camera->y += offset_y;
@@ -269,18 +290,7 @@ WorldAction update_downscale_from_input(
 
     cursor->x += offset_x;
     cursor->y += offset_y;
-    if (cursor->x < 1) {
-        cursor->x = 1;
-    }
-    if (cursor->x > world->width - 2) {
-        cursor->x = world->width - 2;
-    }
-    if (cursor->y < 1) {
-        cursor->y = 1;
-    }
-    if (cursor->y > world->height - 2) {
-        cursor->y = world->height - 2;
-    }
+    clamp_edit_cursor(cursor, world);
 
     simulation->last_downscale_at = now;
     return WORLD_ACTION_DOWNSCALE;

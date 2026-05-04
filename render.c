@@ -6,6 +6,11 @@
 #include "render.h"
 #include "world.h"
 
+/*
+ * Rendering is a two-step process: build a full character frame in memory, then
+ * present that frame to the console in one write. This reduces visible flicker.
+ */
+
 int get_perimeter_length(short visible_width, short visible_height) {
     if (visible_width <= 0 || visible_height <= 0) {
         return 0;
@@ -124,6 +129,7 @@ void overlay_border_animation(
         return;
     }
 
+    /* Rotating the source index makes the static ring look like it is moving. */
     offset = (int)((elapsed_ms / animation->frame_interval_ms) % (DWORD)animation->perimeter_length);
     for (int i = 0; i < animation->perimeter_length; ++i) {
         int source_index = (i + offset) % animation->perimeter_length;
@@ -199,6 +205,60 @@ void draw_box(char *frame, short frame_width, short frame_height, int x, int y, 
         if (x + width - 1 >= 0 && x + width - 1 < frame_width) {
             frame[draw_y * frame_width + (x + width - 1)] = '|';
         }
+    }
+}
+
+/** @brief Return the longest visible text width in a panel title and body. */
+static int get_panel_content_width(const char *title, const char *const lines[], int line_count) {
+    int max_width = title == NULL ? 0 : (int)strlen(title);
+
+    for (int i = 0; i < line_count; ++i) {
+        int line_width = lines[i] == NULL ? 0 : (int)strlen(lines[i]);
+
+        if (line_width > max_width) {
+            max_width = line_width;
+        }
+    }
+
+    return max_width;
+}
+
+/** @brief Draw a filled HUD-style panel sized from its title and text lines. */
+static void draw_text_panel(
+    char *frame,
+    short frame_width,
+    short frame_height,
+    int x,
+    int y,
+    const char *title,
+    const char *const lines[],
+    int line_count) {
+    int panel_width;
+    int panel_height;
+
+    if (frame == NULL || lines == NULL || line_count < 0) {
+        return;
+    }
+
+    panel_width = get_panel_content_width(title, lines, line_count) + 4;
+    panel_height = line_count + 4;
+
+    if (panel_width > frame_width) {
+        panel_width = frame_width;
+    }
+    if (panel_width < 2) {
+        return;
+    }
+
+    fill_rect(frame, frame_width, frame_height, x, y, panel_width, panel_height, ' ');
+    draw_box(frame, frame_width, frame_height, x, y, panel_width, panel_height);
+
+    if (title != NULL) {
+        draw_text(frame, frame_width, frame_height, x + 2, y + 1, title);
+    }
+
+    for (int i = 0; i < line_count; ++i) {
+        draw_text(frame, frame_width, frame_height, x + 2, y + 3 + i, lines[i]);
     }
 }
 
@@ -363,6 +423,10 @@ void render_world_frame(
         render_scale = 1;
     }
 
+    /*
+     * render_scale maps one world cell onto an N by N block of console cells.
+     * This keeps camera math in world coordinates while zoom changes the view.
+     */
     for (short y = 0; y < visible_height; ++y) {
         int world_y = camera->y + (y / render_scale);
 
@@ -522,28 +586,33 @@ void build_edit_frame(
     render_world_frame(frame, visible_width, visible_height, world, camera, cursor, 1, render_scale);
 
     if (show_hud) {
-        int hud_x = 0;
-        int hud_y = 1;
-        int hud_width = 28;
-        int hud_height = 17;
+        char tool_line[64];
+        const char *hud_lines[] = {
+            "WASD   : Move cursor",
+            "Arrows : Move camera",
+            "Space  : Place tool",
+            "C      : Clear map",
+            "Ctrl+Ar: Fast camera",
+            "H      : Toggle HUD",
+            "M      : Toggle map",
+            "Ctrl+/-: Zoom text",
+            "F      : Shrink world",
+            "Enter  : Start sim",
+            "Esc    : Main menu",
+            "",
+            tool_line
+        };
 
-        fill_rect(frame, visible_width, visible_height, hud_x, hud_y, hud_width, hud_height, ' ');
-        draw_box(frame, visible_width, visible_height, hud_x, hud_y, hud_width, hud_height);
-
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 1, "EDIT HUD");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 3, "WASD   : Move cursor");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 4, "Arrows : Move camera");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 5, "Space  : Place tool");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 6, "C      : Clear map");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 7, "Ctrl+Ar: Fast camera");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 8, "H      : Toggle HUD");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 9, "M      : Toggle map");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 10, "Ctrl+/-: Zoom text");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 11, "F      : Shrink world");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 12, "Enter  : Start sim");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 13, "Esc    : Main menu");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 15, "Tool:");
-        draw_text(frame, visible_width, visible_height, hud_x + 8, hud_y + 15, get_edit_pattern(cursor->selected_pattern)->name);
+        snprintf(tool_line, sizeof(tool_line), "Tool   : %s", get_edit_pattern(cursor->selected_pattern)->name);
+        draw_text_panel(
+            frame,
+            visible_width,
+            visible_height,
+            0,
+            1,
+            "EDIT HUD",
+            hud_lines,
+            (int)(sizeof(hud_lines) / sizeof(hud_lines[0])));
     }
 
     if (show_minimap) {
@@ -609,26 +678,29 @@ void build_running_frame(
     render_world_frame(frame, visible_width, visible_height, world, camera, NULL, 0, render_scale);
 
     if (show_hud) {
-        int hud_x = 0;
-        int hud_y = 1;
-        int hud_width = 28;
-        int hud_height = 16;
+        const char *hud_lines[] = {
+            "Arrows : Move camera",
+            "Q / E  : Speed up/down",
+            "P      : Pause toggle",
+            "R      : Reset map",
+            "N      : New random",
+            "Ctrl+Ar: Fast camera",
+            "M      : Toggle map",
+            "H      : Toggle HUD",
+            "Ctrl+/-: Zoom text",
+            "F      : Shrink world",
+            "Esc    : Back to edit"
+        };
 
-        fill_rect(frame, visible_width, visible_height, hud_x, hud_y, hud_width, hud_height, ' ');
-        draw_box(frame, visible_width, visible_height, hud_x, hud_y, hud_width, hud_height);
-
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 1, "RUN HUD");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 3, "Arrows : Move camera");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 4, "Q / E  : Speed down/up");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 5, "P      : Pause toggle");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 6, "R      : Reset map");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 7, "N      : New random");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 8, "Ctrl+Ar: Fast camera");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 9, "M      : Toggle map");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 10, "H      : Toggle HUD");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 11, "Ctrl+/-: Zoom text");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 12, "F      : Shrink world");
-        draw_text(frame, visible_width, visible_height, hud_x + 2, hud_y + 13, "Esc    : Back to edit");
+        draw_text_panel(
+            frame,
+            visible_width,
+            visible_height,
+            0,
+            1,
+            "RUN HUD",
+            hud_lines,
+            (int)(sizeof(hud_lines) / sizeof(hud_lines[0])));
     }
 
     if (show_minimap) {
@@ -692,7 +764,7 @@ void build_help_frame(
         "C                   : Clear the editable map area",
         "H                   : Show or hide the editor HUD",
         "M                   : Show or hide the minimap",
-        "Ctrl + / Ctrl -     : Zoom console text in or out",
+        "Ctrl + Plus/Minus   : Zoom console text in or out",
         "F                   : Shrink world back to current target size",
         "Enter               : Save current edit state and start the simulation",
         "Esc                 : Return to the main menu",
@@ -704,7 +776,7 @@ void build_help_frame(
         "P                   : Pause or resume simulation",
         "M                   : Show or hide the minimap",
         "H                   : Show or hide the running HUD",
-        "Ctrl + / Ctrl -     : Zoom console text in or out",
+        "Ctrl + Plus/Minus   : Zoom console text in or out",
         "F                   : Shrink world back to current target size",
         "R                   : Reset to saved start state of current run",
         "N                   : Generate a new random map",
@@ -744,43 +816,4 @@ void render_help_screen(
     build_help_frame(frame, visible_width, visible_height, animation);
     present_frame(console, frame, visible_width, visible_height);
     free(frame);
-}
-
-void overlay_screen_transition_frame(
-    char *frame,
-    short visible_width,
-    short visible_height,
-    const int *column_offsets,
-    int step,
-    const char *charset,
-    int reveal_mode) {
-    int max_offset = SCREEN_TRANSITION_COLUMN_VARIANCE;
-    size_t charset_length;
-
-    if (frame == NULL || column_offsets == NULL || visible_width <= 0 || visible_height <= 0 ||
-        charset == NULL || charset[0] == '\0') {
-        return;
-    }
-
-    charset_length = strlen(charset);
-
-    for (short x = 0; x < visible_width; ++x) {
-        int front_y = step - column_offsets[x];
-
-        if (!reveal_mode) {
-            if (front_y < 0) {
-                continue;
-            }
-
-            for (int y = 0; y <= front_y && y < visible_height; ++y) {
-                frame[y * visible_width + x] = charset[(x + y + step) % charset_length];
-            }
-        } else {
-            for (int y = front_y; y < visible_height + max_offset; ++y) {
-                if (y >= 0 && y < visible_height) {
-                    frame[y * visible_width + x] = charset[(x + y + step) % charset_length];
-                }
-            }
-        }
-    }
 }

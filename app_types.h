@@ -3,27 +3,49 @@
 
 #include <windows.h>
 
-/** @brief Stores the full simulated world, including border and cell contents. */
+/**
+ * @brief Owns the complete Conway world grid.
+ *
+ * The cells are stored as one flat row-major buffer: `cells[y * width + x]`.
+ * The buffer includes the outer border, so gameplay code usually iterates
+ * from `1` to `width - 2` and from `1` to `height - 2`.
+ */
 typedef struct {
     int width;
     int height;
     char *cells;
 } World;
 
-/** @brief Stores the currently visible console dimensions. */
+/**
+ * @brief Stores the currently visible Windows console dimensions.
+ *
+ * These values are measured in console character cells, not pixels. They are
+ * used as the size of the frame buffer that is written to the console.
+ */
 typedef struct {
     short width;
     short height;
 } ConsoleSize;
 
-/** @brief Tracks the top-left world cell currently visible in the viewport. */
+/**
+ * @brief Tracks the top-left world cell currently visible in the viewport.
+ *
+ * `last_move_at` throttles keyboard repeat so holding an arrow key moves the
+ * camera at a controlled speed instead of once per main-loop frame.
+ */
 typedef struct {
     int x;
     int y;
     DWORD last_move_at;
 } Camera;
 
-/** @brief Holds the Conway timing state and gameplay hotkey cooldowns. */
+/**
+ * @brief Holds Conway simulation timing and action cooldown state.
+ *
+ * The structure keeps all time-based gameplay state together: generation
+ * timing, speed changes, reset/downscale delays, pause toggling, and clear
+ * actions. Times are Windows `GetTickCount()` values in milliseconds.
+ */
 typedef struct {
     DWORD last_step_at;
     DWORD last_speed_change_at;
@@ -35,7 +57,12 @@ typedef struct {
     int paused;
 } Simulation;
 
-/** @brief Stores a moveable edit cursor used before the simulation starts. */
+/**
+ * @brief Stores the movable edit cursor used before the simulation starts.
+ *
+ * The cursor can either toggle one cell or stamp one selected pattern. It also
+ * owns its blink timer, input cooldowns, and currently selected edit pattern.
+ */
 typedef struct {
     int x;
     int y;
@@ -47,7 +74,13 @@ typedef struct {
     int selected_pattern;
 } EditCursor;
 
-/** @brief Describes a rotating border animation that can be reused by menu and gameplay. */
+/**
+ * @brief Describes a reusable rotating border animation.
+ *
+ * `ring_chars` stores one generated character per border cell. Rendering
+ * rotates the read offset over time, which creates the illusion that the
+ * characters spin around the edge of the console.
+ */
 typedef struct {
     DWORD started_at;
     DWORD duration_ms;
@@ -59,7 +92,12 @@ typedef struct {
     const char *charset;
 } BorderAnimation;
 
-/** @brief Identifies the current high-level screen or gameplay state. */
+/**
+ * @brief Identifies the current high-level screen or gameplay state.
+ *
+ * The main loop switches on this enum and delegates input/rendering to the
+ * matching screen function.
+ */
 typedef enum {
     APP_STATE_MENU,
     APP_STATE_HELP,
@@ -69,7 +107,12 @@ typedef enum {
     APP_STATE_EXIT
 } AppState;
 
-/** @brief Defines how a newly selected map should be seeded. */
+/**
+ * @brief Defines how a newly selected map should be seeded.
+ *
+ * Menu choices are converted into this enum first, then `seed_map()` applies
+ * the matching random/demo/Life-Lexicon pattern.
+ */
 typedef enum {
     MAP_SEED_DEMO,
     MAP_SEED_RANDOM,
@@ -87,7 +130,12 @@ typedef enum {
     MAP_SEED_X_PENTOMINO
 } MapSeedType;
 
-/** @brief Describes one placeable Conway structure used in edit mode. */
+/**
+ * @brief Describes one placeable Conway structure used in edit mode.
+ *
+ * `rows` uses `#` for live cells and any other character as empty space. A
+ * height of zero means the default cursor tool, which toggles one cell.
+ */
 typedef struct {
     const char *name;
     const char *rows[5];

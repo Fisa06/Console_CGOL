@@ -4,6 +4,11 @@
 #include "app_config.h"
 #include "world.h"
 
+/*
+ * World data and pattern seeding live in this module. The world buffer is a
+ * flat row-major array, so every coordinate is converted with y * width + x.
+ */
+
 static const PatternDef EDIT_PATTERNS[EDIT_PATTERN_COUNT] = {
     {"Cursor", {NULL, NULL, NULL, NULL, NULL}, 0},
     {"Block", {"##", "##", NULL, NULL, NULL}, 2},
@@ -172,6 +177,17 @@ int create_world(World *world, int width, int height) {
     return 1;
 }
 
+void free_world(World *world) {
+    if (world == NULL) {
+        return;
+    }
+
+    free(world->cells);
+    world->cells = NULL;
+    world->width = 0;
+    world->height = 0;
+}
+
 int ensure_world_capacity_with_offset(World *world, int visible_width, int visible_height, int *offset_x, int *offset_y) {
     int old_width = world->width;
     int old_height = world->height;
@@ -210,6 +226,10 @@ int ensure_world_capacity_with_offset(World *world, int visible_width, int visib
         return 1;
     }
 
+    /*
+     * Keep the old content visually centered when the backing world grows.
+     * The caller applies the same shift to camera/cursor coordinates.
+     */
     shift_x = (new_width - old_width) / 2;
     shift_y = (new_height - old_height) / 2;
 
@@ -220,6 +240,7 @@ int ensure_world_capacity_with_offset(World *world, int visible_width, int visib
 
     memset(resized_cells, DEAD_CELL, (size_t)new_width * (size_t)new_height);
 
+    /* Copy only the playable interior; the border is rebuilt afterwards. */
     for (int y = 1; y < old_height - 1; ++y) {
         for (int x = 1; x < old_width - 1; ++x) {
             resized_cells[(y + shift_y) * new_width + (x + shift_x)] = world->cells[y * old_width + x];
@@ -242,12 +263,9 @@ int ensure_world_capacity_with_offset(World *world, int visible_width, int visib
     return 1;
 }
 
-int ensure_world_capacity(World *world, int visible_width, int visible_height) {
-    return ensure_world_capacity_with_offset(world, visible_width, visible_height, NULL, NULL);
-}
-
-int shrink_world_to_focus(
-    World *world,
+int create_shrunk_world_copy(
+    const World *source,
+    World *destination,
     int visible_width,
     int visible_height,
     int focus_x,
@@ -259,6 +277,10 @@ int shrink_world_to_focus(
     int source_left;
     int source_top;
     char *resized_cells;
+
+    if (source == NULL || destination == NULL || source->cells == NULL) {
+        return 0;
+    }
 
     if (offset_x != NULL) {
         *offset_x = 0;
@@ -275,19 +297,23 @@ int shrink_world_to_focus(
         target_height = MIN_WORLD_HEIGHT;
     }
 
-    if (target_width >= world->width && target_height >= world->height) {
-        return 1;
+    if (target_width > source->width) {
+        target_width = source->width;
+    }
+    if (target_height > source->height) {
+        target_height = source->height;
     }
 
-    if (target_width > world->width) {
-        target_width = world->width;
-    }
-    if (target_height > world->height) {
-        target_height = world->height;
+    if (target_width < 2 || target_height < 2) {
+        return 0;
     }
 
-    source_left = clamp_int(focus_x - (target_width / 2), 0, world->width - target_width);
-    source_top = clamp_int(focus_y - (target_height / 2), 0, world->height - target_height);
+    /*
+     * Choose a source rectangle around the requested focus point, but clamp it
+     * so the rectangle always stays inside the existing world.
+     */
+    source_left = clamp_int(focus_x - (target_width / 2), 0, source->width - target_width);
+    source_top = clamp_int(focus_y - (target_height / 2), 0, source->height - target_height);
 
     resized_cells = (char *)malloc((size_t)target_width * (size_t)target_height);
     if (resized_cells == NULL) {
@@ -296,23 +322,24 @@ int shrink_world_to_focus(
 
     memset(resized_cells, DEAD_CELL, (size_t)target_width * (size_t)target_height);
 
+    /* Copy the selected playable area into a fresh destination buffer. */
     for (int y = 1; y < target_height - 1; ++y) {
         for (int x = 1; x < target_width - 1; ++x) {
             int old_x = source_left + x;
             int old_y = source_top + y;
 
-            if (old_x > 0 && old_x < world->width - 1 &&
-                old_y > 0 && old_y < world->height - 1) {
-                resized_cells[y * target_width + x] = world->cells[old_y * world->width + old_x];
+            if (old_x > 0 && old_x < source->width - 1 &&
+                old_y > 0 && old_y < source->height - 1) {
+                resized_cells[y * target_width + x] = source->cells[old_y * source->width + old_x];
             }
         }
     }
 
-    free(world->cells);
-    world->cells = resized_cells;
-    world->width = target_width;
-    world->height = target_height;
-    apply_world_border(world);
+    free(destination->cells);
+    destination->cells = resized_cells;
+    destination->width = target_width;
+    destination->height = target_height;
+    apply_world_border(destination);
 
     if (offset_x != NULL) {
         *offset_x = -source_left;
@@ -348,6 +375,7 @@ void stamp_pattern(World *world, int origin_x, int origin_y, const char *const p
         int pattern_width = (int)strlen(pattern[y]);
 
         for (int x = 0; x < pattern_width; ++x) {
+            /* Only # is painted; dots/spaces keep the existing map untouched. */
             if (pattern[y][x] == '#') {
                 set_cell(world, origin_x + x, origin_y + y, LIVE_CELL);
             }
