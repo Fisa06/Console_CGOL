@@ -1,6 +1,6 @@
 # Console CGOL
 
-A small Windows console project with **Conway's Game of Life**, written in C.
+A small (Windows-only for now) console project with **Conway's Game of Life**, written in C.
 
 It started as a simple console simulation, but I gradually added a menu, a map editor, camera movement, known Life patterns, random maps, HUD panels, a minimap, runtime resizing, font zoom handling, reset support, and a small test target.
 
