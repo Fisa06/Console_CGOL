@@ -1,872 +1,671 @@
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <windows.h>
 
-#define WORLD_SCALE_FACTOR 2
-#define MIN_WORLD_WIDTH 120
-#define MIN_WORLD_HEIGHT 60
-#define RANDOM_FILL_PERCENT 38
+#include "app_config.h"
+#include "app_types.h"
+#include "console_controls.h"
+#include "render.h"
+#include "simulation.h"
+#include "world.h"
 
-#define LIVE_CELL '#'
-#define DEAD_CELL '.'
-#define BORDER_CELL '@'
+static const char *MAIN_MENU_OPTIONS[] = {
+    "Start Game",
+    "Random Map Gen",
+    "Maps",
+    "Help",
+    "Exit"
+};
 
-#define FRAME_DELAY_MS 33
-#define INITIAL_SIMULATION_DELAY_MS 180
-#define MIN_SIMULATION_DELAY_MS 30
-#define MAX_SIMULATION_DELAY_MS 800
-#define SIMULATION_DELAY_STEP_MS 20
-
-#define RESIZE_ANIMATION_MS 2000
-#define EDGE_CHARSET "_/->"
-
-#define CAMERA_MOVE_DELAY_MS 5
-#define SPEED_CONTROL_DELAY_MS 10
-#define RESET_CONTROL_DELAY_MS 160
-
-/** @brief Stores the full simulated world, including the border and all cells. */
 typedef struct {
-    int width;
-    int height;
-    char *cells;
-} World;
-
-/** @brief Stores the visible size of the current console window in characters. */
-typedef struct {
-    short width;
-    short height;
-} ConsoleSize;
-
-/** @brief Holds state for the temporary spinning edge animation shown after resize. */
-typedef struct {
-    DWORD started_at;
-    int active;
-    int perimeter_length;
-    char *ring_chars;
-} ResizeAnimation;
-
-/** @brief Tracks the top-left corner of the viewport inside the larger world. */
-typedef struct {
-    int x;
-    int y;
-    DWORD last_move_at;
-} Camera;
-
-/** @brief Stores timing information for simulation ticks and hotkey throttling. */
-typedef struct {
-    DWORD last_step_at;
-    DWORD last_speed_change_at;
-    DWORD step_delay_ms;
-    DWORD last_reset_at;
-} Simulation;
-
-/* ========================================================================== */
-/* World Generation                                                            */
-/* ========================================================================== */
+    char text[64];
+    DWORD expires_at;
+} ActionMessage;
 
 /**
- * @brief Return a random Conway cell for new or randomized map areas.
+ * @brief Store one temporary on-screen action message with automatic expiration.
  *
- * @return LIVE_CELL or DEAD_CELL based on RANDOM_FILL_PERCENT.
+ * The render layer reads this structure every frame and automatically stops
+ * drawing it after `ACTION_MESSAGE_DURATION_MS`.
  */
-static char random_cell(void) {
-    return (rand() % 100) < RANDOM_FILL_PERCENT ? LIVE_CELL : DEAD_CELL;
+static void show_action_message(ActionMessage *message, const char *text) {
+    snprintf(message->text, sizeof(message->text), "%s", text);
+    message->expires_at = GetTickCount() + ACTION_MESSAGE_DURATION_MS;
 }
 
 /**
- * @brief Return one random character used by the resize border animation.
+ * @brief Store one formatted temporary action message containing a millisecond value.
  *
- * @return A character from EDGE_CHARSET.
+ * Used for simulation speed feedback, for example after Q/E changes the step
+ * delay.
  */
-static char random_edge_char(void) {
-    size_t charset_length = strlen(EDGE_CHARSET);
-    return EDGE_CHARSET[rand() % charset_length];
+static void show_action_message_format(ActionMessage *message, const char *prefix, DWORD value_ms) {
+    snprintf(message->text, sizeof(message->text), "%s %lums", prefix, (unsigned long)value_ms);
+    message->expires_at = GetTickCount() + ACTION_MESSAGE_DURATION_MS;
 }
 
 /**
- * @brief Allocate and initialize the backing world grid.
+ * @brief Return the currently visible action message text.
  *
- * @param world Destination world structure.
- * @param width Requested world width.
- * @param height Requested world height.
- * @return 1 on success, 0 if allocation fails.
+ * The function also clears expired messages, so callers can pass the result
+ * directly to the render function without managing expiration separately.
  */
-static int create_world(World *world, int width, int height) {
-    int cell_count = width * height;
+static const char *get_visible_action_message(ActionMessage *message) {
+    if (message->text[0] == '\0') {
+        return NULL;
+    }
 
-    world->cells = (char *)malloc((size_t)cell_count);
-    if (world->cells == NULL) {
+    if ((LONG)(GetTickCount() - message->expires_at) >= 0) {
+        message->text[0] = '\0';
+        message->expires_at = 0;
+        return NULL;
+    }
+
+    return message->text;
+}
+
+/**
+ * @brief Convert a world action into a short user-facing popup caption.
+ *
+ * Input-handling functions return enum values instead of UI strings. Keeping
+ * the conversion here avoids mixing rendering text into simulation code.
+ */
+static const char *get_world_action_message(WorldAction action) {
+    switch (action) {
+        case WORLD_ACTION_RESET:
+            return "Map reset";
+        case WORLD_ACTION_RANDOM:
+            return "New random map";
+        case WORLD_ACTION_DOWNSCALE:
+            return "World shrunk to current target";
+        case WORLD_ACTION_NONE:
+        default:
+            return NULL;
+    }
+}
+
+/**
+ * @brief Release all runtime-owned buffers before exiting.
+ *
+ * This is called on normal exit and on fatal allocation/render-step errors.
+ */
+static void cleanup(World *world, World *saved_world, BorderAnimation *game_animation, BorderAnimation *menu_animation) {
+    free_world(world);
+    free_world(saved_world);
+    free_border_animation(game_animation);
+    free_border_animation(menu_animation);
+}
+
+/**
+ * @brief Allocate the main and saved world buffers for the current console size.
+ *
+ * The initial map is at least `MIN_WORLD_WIDTH` by `MIN_WORLD_HEIGHT`, but it
+ * grows with the console size using `WORLD_SCALE_FACTOR` so the camera has room
+ * to move beyond the visible screen.
+ */
+static int initialize_worlds(World *world, World *saved_world, const ConsoleSize *console_size) {
+    int initial_width =
+        console_size->width * WORLD_SCALE_FACTOR > MIN_WORLD_WIDTH
+            ? console_size->width * WORLD_SCALE_FACTOR
+            : MIN_WORLD_WIDTH;
+    int initial_height =
+        console_size->height * WORLD_SCALE_FACTOR > MIN_WORLD_HEIGHT
+            ? console_size->height * WORLD_SCALE_FACTOR
+            : MIN_WORLD_HEIGHT;
+
+    if (!create_world(world, initial_width, initial_height)) {
         return 0;
     }
 
-    world->width = width;
-    world->height = height;
-
-    for (int i = 0; i < cell_count; ++i) {
-        world->cells[i] = random_cell();
+    if (!create_world(saved_world, initial_width, initial_height)) {
+        free_world(world);
+        return 0;
     }
 
     return 1;
 }
 
 /**
- * @brief Paint the outer world border with a non-simulated wall character.
+ * @brief Initialize the simulation timing defaults used by the app.
  *
- * @param world World whose border should become BORDER_CELL.
+ * The simulation starts paused because the user first enters edit mode. All
+ * cooldown timestamps are set to the current tick so held keys do not trigger
+ * immediately during startup.
  */
-static void apply_world_border(World *world) {
-    if (world->cells == NULL || world->width <= 0 || world->height <= 0) {
-        return;
-    }
-
-    for (int x = 0; x < world->width; ++x) {
-        world->cells[x] = BORDER_CELL;
-        world->cells[(world->height - 1) * world->width + x] = BORDER_CELL;
-    }
-
-    for (int y = 0; y < world->height; ++y) {
-        world->cells[y * world->width] = BORDER_CELL;
-        world->cells[y * world->width + (world->width - 1)] = BORDER_CELL;
-    }
-}
-
-/**
- * @brief Fill the entire world with a single character value.
- *
- * @param world World to clear.
- * @param fill Character used for every cell.
- */
-static void clear_world(World *world, char fill) {
-    if (world->cells == NULL) {
-        return;
-    }
-
-    memset(world->cells, fill, (size_t)world->width * (size_t)world->height);
-}
-
-/**
- * @brief Safely assign a single cell if the target coordinates are valid.
- *
- * @param world World to modify.
- * @param x X coordinate inside the world.
- * @param y Y coordinate inside the world.
- * @param value Character to write.
- */
-static void set_cell(World *world, int x, int y, char value) {
-    if (x < 0 || x >= world->width || y < 0 || y >= world->height) {
-        return;
-    }
-
-    world->cells[y * world->width + x] = value;
-}
-
-/**
- * @brief Stamp an ASCII pattern into the world using LIVE_CELL as the active mark.
- *
- * @param world World to modify.
- * @param origin_x Left position of the pattern.
- * @param origin_y Top position of the pattern.
- * @param pattern Array of C strings representing rows.
- * @param pattern_height Number of rows in the pattern.
- */
-static void stamp_pattern(World *world, int origin_x, int origin_y, const char *pattern[], int pattern_height) {
-    for (int y = 0; y < pattern_height; ++y) {
-        int pattern_width = (int)strlen(pattern[y]);
-
-        for (int x = 0; x < pattern_width; ++x) {
-            if (pattern[y][x] == LIVE_CELL) {
-                set_cell(world, origin_x + x, origin_y + y, LIVE_CELL);
-            }
-        }
-    }
-}
-
-/**
- * @brief Seed the repeatable demo layout shown on startup and after pressing R.
- *
- * @param world World to initialize.
- */
-static void seed_demo_patterns(World *world) {
-    static const char *glider[] = {
-        ".#.",
-        "..#",
-        "###"
-    };
-    static const char *blinker[] = {
-        "###"
-    };
-    static const char *toad[] = {
-        ".###",
-        "###."
-    };
-    static const char *beacon[] = {
-        "##..",
-        "##..",
-        "..##",
-        "..##"
-    };
-    int center_x = world->width / 2;
-    int center_y = world->height / 2;
-
-    clear_world(world, DEAD_CELL);
-
-    stamp_pattern(world, center_x - 10, center_y - 5, glider, 3);
-    stamp_pattern(world, center_x - 2, center_y, blinker, 1);
-    stamp_pattern(world, center_x + 6, center_y - 2, toad, 2);
-    stamp_pattern(world, center_x - 12, center_y + 4, beacon, 4);
-
-    for (int x = center_x - 20; x <= center_x + 20; ++x) {
-        if (rand() % 100 < 28) {
-            set_cell(world, x, center_y + 10 + (rand() % 6), LIVE_CELL);
-        }
-    }
-
-    apply_world_border(world);
-}
-
-/**
- * @brief Fill the interior of the map with a fresh random pattern.
- *
- * @param world World to randomize.
- */
-static void seed_random_map(World *world) {
-    for (int y = 1; y < world->height - 1; ++y) {
-        for (int x = 1; x < world->width - 1; ++x) {
-            world->cells[y * world->width + x] = random_cell();
-        }
-    }
-
-    apply_world_border(world);
-}
-
-/**
- * @brief Grow the world when the console window becomes larger.
- *
- * Existing cells are preserved and only the newly added area is randomized.
- *
- * @param world World to resize.
- * @param visible_width Current console width.
- * @param visible_height Current console height.
- * @return 1 on success, 0 if allocation fails.
- */
-static int ensure_world_capacity(World *world, int visible_width, int visible_height) {
-    int required_width = visible_width * WORLD_SCALE_FACTOR;
-    int required_height = visible_height * WORLD_SCALE_FACTOR;
-    int new_width = world->width;
-    int new_height = world->height;
-    char *resized_cells;
-
-    if (required_width < MIN_WORLD_WIDTH) {
-        required_width = MIN_WORLD_WIDTH;
-    }
-
-    if (required_height < MIN_WORLD_HEIGHT) {
-        required_height = MIN_WORLD_HEIGHT;
-    }
-
-    if (new_width < required_width) {
-        new_width = required_width;
-    }
-
-    if (new_height < required_height) {
-        new_height = required_height;
-    }
-
-    if (new_width == world->width && new_height == world->height) {
-        return 1;
-    }
-
-    resized_cells = (char *)malloc((size_t)new_width * (size_t)new_height);
-    if (resized_cells == NULL) {
-        return 0;
-    }
-
-    for (int y = 0; y < new_height; ++y) {
-        for (int x = 0; x < new_width; ++x) {
-            if (x < world->width && y < world->height) {
-                resized_cells[y * new_width + x] = world->cells[y * world->width + x];
-            } else {
-                resized_cells[y * new_width + x] = random_cell();
-            }
-        }
-    }
-
-    free(world->cells);
-    world->cells = resized_cells;
-    world->width = new_width;
-    world->height = new_height;
-    apply_world_border(world);
-    return 1;
-}
-
-/* ========================================================================== */
-/* Console And Camera                                                          */
-/* ========================================================================== */
-
-/**
- * @brief Query the currently visible console window size from the Windows API.
- *
- * @param console Console output handle.
- * @param size Output structure receiving width and height.
- * @return 1 on success, 0 if the API call fails.
- */
-static int get_console_size(HANDLE console, ConsoleSize *size) {
-    CONSOLE_SCREEN_BUFFER_INFO info;
-
-    if (!GetConsoleScreenBufferInfo(console, &info)) {
-        return 0;
-    }
-
-    size->width = (short)(info.srWindow.Right - info.srWindow.Left + 1);
-    size->height = (short)(info.srWindow.Bottom - info.srWindow.Top + 1);
-    return size->width > 0 && size->height > 0;
-}
-
-/**
- * @brief Hide the blinking console cursor so the ASCII view looks cleaner.
- *
- * @param console Console output handle.
- */
-static void hide_cursor(HANDLE console) {
-    CONSOLE_CURSOR_INFO cursor_info;
-
-    if (GetConsoleCursorInfo(console, &cursor_info)) {
-        cursor_info.bVisible = FALSE;
-        SetConsoleCursorInfo(console, &cursor_info);
-    }
-}
-
-/**
- * @brief Clamp one camera axis so the viewport cannot scroll out of bounds.
- *
- * @param value Desired camera coordinate.
- * @param world_size Size of the world on this axis.
- * @param visible_size Size of the viewport on this axis.
- * @return A safe camera coordinate.
- */
-static int clamp_camera_axis(int value, int world_size, int visible_size) {
-    int max_offset = world_size - visible_size;
-
-    if (max_offset < 0) {
-        max_offset = 0;
-    }
-
-    if (value < 0) {
-        return 0;
-    }
-
-    if (value > max_offset) {
-        return max_offset;
-    }
-
-    return value;
-}
-
-/**
- * @brief Clamp both camera coordinates against the world bounds.
- *
- * @param camera Camera to clamp.
- * @param world World used as bounds.
- * @param visible_width Current viewport width.
- * @param visible_height Current viewport height.
- */
-static void clamp_camera(Camera *camera, const World *world, short visible_width, short visible_height) {
-    camera->x = clamp_camera_axis(camera->x, world->width, visible_width);
-    camera->y = clamp_camera_axis(camera->y, world->height, visible_height);
-}
-
-/**
- * @brief Recenter the viewport onto the middle of the world.
- *
- * @param camera Camera to move.
- * @param world World used for centering.
- * @param visible_width Current viewport width.
- * @param visible_height Current viewport height.
- */
-static void center_camera(Camera *camera, const World *world, short visible_width, short visible_height) {
-    camera->x = (world->width - visible_width) / 2;
-    camera->y = (world->height - visible_height) / 2;
-    clamp_camera(camera, world, visible_width, visible_height);
-}
-
-/**
- * @brief Read the arrow keys and pan the camera through the larger world.
- *
- * @param camera Camera to update.
- * @param world World used for bounds checking.
- * @param visible_width Current viewport width.
- * @param visible_height Current viewport height.
- */
-static void update_camera_from_input(Camera *camera, const World *world, short visible_width, short visible_height) {
-    DWORD now = GetTickCount();
-    bool moved = false;
-
-    if (now - camera->last_move_at < CAMERA_MOVE_DELAY_MS) {
-        return;
-    }
-
-    if (GetAsyncKeyState(VK_LEFT) & 0x8000) {
-        camera->x -= 1;
-        moved = true;
-    }
-
-    if (GetAsyncKeyState(VK_RIGHT) & 0x8000) {
-        camera->x += 1;
-        moved = true;
-    }
-
-    if (GetAsyncKeyState(VK_UP) & 0x8000) {
-        camera->y -= 1;
-        moved = true;
-    }
-
-    if (GetAsyncKeyState(VK_DOWN) & 0x8000) {
-        camera->y += 1;
-        moved = true;
-    }
-
-    if (moved) {
-        clamp_camera(camera, world, visible_width, visible_height);
-        camera->last_move_at = now;
-    }
-}
-
-/* ========================================================================== */
-/* Simulation                                                                  */
-/* ========================================================================== */
-
-/**
- * @brief Count the alive neighbors around one cell.
- *
- * Only LIVE_CELL contributes to Conway's rules; BORDER_CELL is ignored.
- *
- * @param world World to read from.
- * @param x X position of the target cell.
- * @param y Y position of the target cell.
- * @return Number of live neighbors from 0 to 8.
- */
-static int count_live_neighbors(const World *world, int x, int y) {
-    int neighbors = 0;
-
-    for (int offset_y = -1; offset_y <= 1; ++offset_y) {
-        for (int offset_x = -1; offset_x <= 1; ++offset_x) {
-            int neighbor_x;
-            int neighbor_y;
-
-            if (offset_x == 0 && offset_y == 0) {
-                continue;
-            }
-
-            neighbor_x = x + offset_x;
-            neighbor_y = y + offset_y;
-
-            if (neighbor_x < 0 || neighbor_x >= world->width || neighbor_y < 0 || neighbor_y >= world->height) {
-                continue;
-            }
-
-            if (world->cells[neighbor_y * world->width + neighbor_x] == LIVE_CELL) {
-                neighbors += 1;
-            }
-        }
-    }
-
-    return neighbors;
-}
-
-/**
- * @brief Calculate one full Conway generation and replace the old world state.
- *
- * @param world World to advance.
- * @return 1 on success, 0 if allocation fails.
- */
-static int step_simulation(World *world) {
-    char *next_cells = (char *)malloc((size_t)world->width * (size_t)world->height);
-
-    if (next_cells == NULL) {
-        return 0;
-    }
-
-    memset(next_cells, DEAD_CELL, (size_t)world->width * (size_t)world->height);
-
-    for (int y = 1; y < world->height - 1; ++y) {
-        for (int x = 1; x < world->width - 1; ++x) {
-            int neighbors = count_live_neighbors(world, x, y);
-            char current = world->cells[y * world->width + x];
-
-            if (current == LIVE_CELL) {
-                next_cells[y * world->width + x] =
-                    (neighbors == 2 || neighbors == 3) ? LIVE_CELL : DEAD_CELL;
-            } else {
-                next_cells[y * world->width + x] = (neighbors == 3) ? LIVE_CELL : DEAD_CELL;
-            }
-        }
-    }
-
-    free(world->cells);
-    world->cells = next_cells;
-    apply_world_border(world);
-    return 1;
-}
-
-/**
- * @brief Advance the world only when the configured simulation delay has elapsed.
- *
- * @param world World to simulate.
- * @param simulation Timing state for the simulation.
- * @return 1 on success, 0 if stepping the simulation fails.
- */
-static int try_step_simulation(World *world, Simulation *simulation) {
-    DWORD now = GetTickCount();
-
-    if (now - simulation->last_step_at < simulation->step_delay_ms) {
-        return 1;
-    }
-
-    if (!step_simulation(world)) {
-        return 0;
-    }
-
-    simulation->last_step_at = now;
-    return 1;
-}
-
-/* ========================================================================== */
-/* Input                                                                       */
-/* ========================================================================== */
-
-/**
- * @brief Handle Q/E speed control while keeping changes nicely rate-limited.
- *
- * @param simulation Simulation timing state to modify.
- */
-static void update_speed_from_input(Simulation *simulation) {
-    DWORD now = GetTickCount();
-    bool changed = false;
-
-    if (now - simulation->last_speed_change_at < SPEED_CONTROL_DELAY_MS) {
-        return;
-    }
-
-    if ((GetAsyncKeyState('Q') & 0x8000) && simulation->step_delay_ms > MIN_SIMULATION_DELAY_MS) {
-        DWORD next_delay = simulation->step_delay_ms - SIMULATION_DELAY_STEP_MS;
-        simulation->step_delay_ms = next_delay < MIN_SIMULATION_DELAY_MS ? MIN_SIMULATION_DELAY_MS : next_delay;
-        changed = true;
-    }
-
-    if ((GetAsyncKeyState('E') & 0x8000) && simulation->step_delay_ms < MAX_SIMULATION_DELAY_MS) {
-        DWORD next_delay = simulation->step_delay_ms + SIMULATION_DELAY_STEP_MS;
-        simulation->step_delay_ms = next_delay > MAX_SIMULATION_DELAY_MS ? MAX_SIMULATION_DELAY_MS : next_delay;
-        changed = true;
-    }
-
-    if (changed) {
-        simulation->last_speed_change_at = now;
-    }
-}
-
-/**
- * @brief Restore the original demo map and recenter the viewport.
- *
- * @param world World to reset.
- * @param camera Camera to recenter.
- * @param simulation Simulation state to retime.
- * @param visible_width Current viewport width.
- * @param visible_height Current viewport height.
- */
-static void restart_demo_map(
-    World *world,
-    Camera *camera,
-    Simulation *simulation,
-    short visible_width,
-    short visible_height) {
-    seed_demo_patterns(world);
-    center_camera(camera, world, visible_width, visible_height);
+static void initialize_simulation(Simulation *simulation) {
+    simulation->step_delay_ms = INITIAL_SIMULATION_DELAY_MS;
     simulation->last_step_at = GetTickCount();
+    simulation->last_speed_change_at = GetTickCount();
+    simulation->last_reset_at = GetTickCount();
+    simulation->last_downscale_at = GetTickCount();
+    simulation->last_pause_toggle_at = GetTickCount();
+    simulation->last_clear_at = GetTickCount();
+    simulation->paused = 1;
 }
 
 /**
- * @brief Generate a fresh random map and recenter the viewport.
+ * @brief Recreate animations and preserve view position after a console resize.
  *
- * @param world World to reset.
- * @param camera Camera to recenter.
- * @param simulation Simulation state to retime.
- * @param visible_width Current viewport width.
- * @param visible_height Current viewport height.
+ * When the backing world grows, existing cells are shifted toward the new
+ * center. The same offsets are applied to the camera and edit cursor so the
+ * visible content does not jump unexpectedly.
  */
-static void restart_random_map(
-    World *world,
+static void handle_resize(
+    const ConsoleSize *console_size,
+    short world_view_width,
+    short world_view_height,
+    ConsoleSize *previous_size,
+    AppState app_state,
+    BorderAnimation *menu_animation,
+    BorderAnimation *game_animation,
     Camera *camera,
-    Simulation *simulation,
-    short visible_width,
-    short visible_height) {
-    seed_random_map(world);
-    center_camera(camera, world, visible_width, visible_height);
-    simulation->last_step_at = GetTickCount();
-}
-
-/**
- * @brief Handle the restart hotkeys R and N with basic debounce timing.
- *
- * @param world World to reset when needed.
- * @param camera Camera to recenter after reset.
- * @param simulation Simulation timing state.
- * @param visible_width Current viewport width.
- * @param visible_height Current viewport height.
- */
-static void update_reset_from_input(
-    World *world,
-    Camera *camera,
-    Simulation *simulation,
-    short visible_width,
-    short visible_height) {
-    DWORD now = GetTickCount();
-
-    if (now - simulation->last_reset_at < RESET_CONTROL_DELAY_MS) {
+    EditCursor *edit_cursor,
+    int offset_x,
+    int offset_y,
+    const World *world) {
+    if (console_size->width == previous_size->width && console_size->height == previous_size->height) {
         return;
     }
 
-    if (GetAsyncKeyState('R') & 0x8000) {
-        restart_demo_map(world, camera, simulation, visible_width, visible_height);
-        simulation->last_reset_at = now;
-        return;
+    start_border_animation(
+        menu_animation,
+        console_size->width,
+        console_size->height,
+        MENU_EDGE_CHARSET,
+        MENU_EDGE_FRAME_MS,
+        0,
+        1);
+
+    if (app_state == APP_STATE_EDIT || app_state == APP_STATE_RUNNING) {
+        start_border_animation(
+            game_animation,
+            console_size->width,
+            console_size->height,
+            GAME_EDGE_CHARSET,
+            GAME_EDGE_FRAME_MS,
+            GAME_RESIZE_ANIMATION_MS,
+            0);
     }
 
-    if (GetAsyncKeyState('N') & 0x8000) {
-        restart_random_map(world, camera, simulation, visible_width, visible_height);
-        simulation->last_reset_at = now;
-    }
-}
-
-/* ========================================================================== */
-/* Resize Animation And Rendering                                              */
-/* ========================================================================== */
-
-/**
- * @brief Compute the number of character positions on the current screen border.
- *
- * @param visible_width Current viewport width.
- * @param visible_height Current viewport height.
- * @return Number of perimeter positions.
- */
-static int get_perimeter_length(short visible_width, short visible_height) {
-    if (visible_width <= 0 || visible_height <= 0) {
-        return 0;
-    }
-
-    if (visible_width == 1 && visible_height == 1) {
-        return 1;
-    }
-
-    if (visible_width == 1) {
-        return visible_height;
-    }
-
-    if (visible_height == 1) {
-        return visible_width;
-    }
-
-    return (visible_width * 2) + ((visible_height - 2) * 2);
+    camera->x += offset_x;
+    camera->y += offset_y;
+    edit_cursor->x += offset_x;
+    edit_cursor->y += offset_y;
+    clamp_camera(camera, world, world_view_width, world_view_height);
+    clamp_edit_cursor(edit_cursor, world);
+    *previous_size = *console_size;
 }
 
 /**
- * @brief Free the allocated buffer for the resize animation.
+ * @brief Seed one map selection and immediately enter edit mode.
  *
- * @param animation Animation state to clear.
+ * This small wrapper keeps all menu paths consistent: Start Game, Random Map
+ * Gen, and Maps all go through the same editor initialization.
  */
-static void free_resize_animation(ResizeAnimation *animation) {
-    free(animation->ring_chars);
-    animation->ring_chars = NULL;
-    animation->perimeter_length = 0;
-    animation->active = 0;
+static void open_editor_with_seed(
+    World *world,
+    World *saved_world,
+    Camera *camera,
+    EditCursor *edit_cursor,
+    Simulation *simulation,
+    short world_view_width,
+    short world_view_height,
+    AppState *app_state,
+    MapSeedType map_seed) {
+    enter_edit_mode(
+        world,
+        saved_world,
+        camera,
+        edit_cursor,
+        simulation,
+        world_view_width,
+        world_view_height,
+        map_seed);
+    *app_state = APP_STATE_EDIT;
 }
 
 /**
- * @brief Create a fresh spinning border animation after a console resize.
+ * @brief Ensure both live and saved world buffers fit the current viewport.
  *
- * @param animation Animation state to initialize.
- * @param visible_width Current viewport width.
- * @param visible_height Current viewport height.
- * @return 1 on success, 0 if allocation fails or perimeter is invalid.
+ * The live world offset is returned to the caller because the camera and cursor
+ * track live content. The saved world is resized in parallel so R still restores
+ * a map with matching dimensions.
  */
-static int start_resize_animation(ResizeAnimation *animation, short visible_width, short visible_height) {
-    int perimeter_length = get_perimeter_length(visible_width, visible_height);
+static int resize_world_buffers(
+    World *world,
+    World *saved_world,
+    short world_view_width,
+    short world_view_height,
+    int *offset_x,
+    int *offset_y) {
+    int saved_offset_x = 0;
+    int saved_offset_y = 0;
 
-    free_resize_animation(animation);
-    if (perimeter_length <= 0) {
+    if (!ensure_world_capacity_with_offset(world, world_view_width, world_view_height, offset_x, offset_y)) {
         return 0;
     }
 
-    animation->ring_chars = (char *)malloc((size_t)perimeter_length);
-    if (animation->ring_chars == NULL) {
+    if (!ensure_world_capacity_with_offset(
+            saved_world,
+            world_view_width,
+            world_view_height,
+            &saved_offset_x,
+            &saved_offset_y)) {
         return 0;
     }
 
-    for (int i = 0; i < perimeter_length; ++i) {
-        animation->ring_chars[i] = random_edge_char();
-    }
-
-    animation->perimeter_length = perimeter_length;
-    animation->started_at = GetTickCount();
-    animation->active = 1;
     return 1;
 }
 
 /**
- * @brief Write one character to a logical border position in the frame buffer.
+ * @brief Compute how often gameplay frames should be redrawn for the current zoom scale.
  *
- * @param frame Output frame buffer.
- * @param visible_width Frame width.
- * @param visible_height Frame height.
- * @param index Perimeter index.
- * @param value Character to draw.
+ * Rendering very large zoomed-out views is more expensive, so larger render
+ * scales get a slightly longer redraw interval to keep the app responsive.
  */
-static void write_edge_cell(char *frame, short visible_width, short visible_height, int index, char value) {
-    int x = 0;
-    int y = 0;
-
-    if (visible_width == 1 && visible_height == 1) {
-        frame[0] = value;
-        return;
+static DWORD get_render_interval_ms(int render_scale) {
+    if (render_scale < 1) {
+        render_scale = 1;
     }
 
-    if (visible_height == 1) {
-        frame[index] = value;
-        return;
-    }
-
-    if (visible_width == 1) {
-        frame[index * visible_width] = value;
-        return;
-    }
-
-    if (index < visible_width) {
-        x = index;
-        y = 0;
-    } else if (index < visible_width + visible_height - 2) {
-        x = visible_width - 1;
-        y = index - visible_width + 1;
-    } else if (index < (visible_width * 2) + visible_height - 2) {
-        x = visible_width - 1 - (index - (visible_width + visible_height - 2));
-        y = visible_height - 1;
-    } else {
-        x = 0;
-        y = visible_height - 2 - (index - ((visible_width * 2) + visible_height - 2));
-    }
-
-    frame[y * visible_width + x] = value;
+    return BASE_RENDER_DELAY_MS + (DWORD)(render_scale - 1) * RENDER_DELAY_PER_SCALE_MS;
 }
 
 /**
- * @brief Draw the animated resize border on top of the current frame.
+ * @brief Handle one main-menu frame.
  *
- * @param frame Output frame buffer.
- * @param visible_width Frame width.
- * @param visible_height Frame height.
- * @param animation Active resize animation state.
+ * Reads menu movement/Enter, changes `app_state` when an option is selected,
+ * and renders the centered menu with its animated border.
  */
-static void overlay_resize_animation(
-    char *frame,
-    short visible_width,
-    short visible_height,
-    ResizeAnimation *animation) {
-    DWORD elapsed_ms;
-    int offset;
-
-    if (!animation->active || animation->ring_chars == NULL || animation->perimeter_length <= 0) {
-        return;
-    }
-
-    elapsed_ms = GetTickCount() - animation->started_at;
-    if (elapsed_ms >= RESIZE_ANIMATION_MS) {
-        free_resize_animation(animation);
-        return;
-    }
-
-    offset = (int)((elapsed_ms / FRAME_DELAY_MS) % (DWORD)animation->perimeter_length);
-    for (int i = 0; i < animation->perimeter_length; ++i) {
-        int source_index = (i + offset) % animation->perimeter_length;
-        write_edge_cell(frame, visible_width, visible_height, i, animation->ring_chars[source_index]);
-    }
-}
-
-/**
- * @brief Render the visible camera region of the world into the console.
- *
- * The function first copies the viewport into a temporary frame buffer and then
- * overlays the resize animation if it is active.
- *
- * @param console Console output handle.
- * @param world World to render.
- * @param visible_width Current viewport width.
- * @param visible_height Current viewport height.
- * @param camera Current viewport position.
- * @param animation Optional resize animation overlay.
- */
-static void render_world(
+static void run_main_menu(
     HANDLE console,
-    const World *world,
-    short visible_width,
-    short visible_height,
-    const Camera *camera,
-    ResizeAnimation *animation) {
-    COORD origin = {0, 0};
-    DWORD written = 0;
-    int frame_cells = visible_width * visible_height;
-    char *frame = (char *)malloc((size_t)frame_cells);
+    const ConsoleSize *console_size,
+    short world_view_width,
+    short world_view_height,
+    World *world,
+    World *saved_world,
+    Camera *camera,
+    EditCursor *edit_cursor,
+    Simulation *simulation,
+    AppState *app_state,
+    int *selected_index,
+    DWORD *last_move_at,
+    DWORD *last_enter_at,
+    BorderAnimation *menu_animation) {
+    update_menu_selection(
+        selected_index,
+        (int)(sizeof(MAIN_MENU_OPTIONS) / sizeof(MAIN_MENU_OPTIONS[0])),
+        last_move_at);
 
-    if (frame == NULL) {
-        return;
+    if (enter_pressed() && GetTickCount() - *last_enter_at > MENU_MOVE_DELAY_MS) {
+        *last_enter_at = GetTickCount();
+
+        if (*selected_index == 0) {
+            open_editor_with_seed(
+                world, saved_world, camera, edit_cursor, simulation, world_view_width, world_view_height, app_state, MAP_SEED_DEMO);
+        } else if (*selected_index == 1) {
+            open_editor_with_seed(
+                world, saved_world, camera, edit_cursor, simulation, world_view_width, world_view_height, app_state, MAP_SEED_RANDOM);
+        } else if (*selected_index == 2) {
+            *app_state = APP_STATE_PREGEN_MENU;
+        } else if (*selected_index == 3) {
+            *app_state = APP_STATE_HELP;
+        } else if (*selected_index == 4) {
+            *app_state = APP_STATE_EXIT;
+        }
     }
 
-    for (short y = 0; y < visible_height; ++y) {
-        int world_y = camera->y + y;
-
-        if (world_y >= world->height) {
-            world_y = world->height - 1;
-        }
-
-        for (short x = 0; x < visible_width; ++x) {
-            int world_x = camera->x + x;
-
-            if (world_x >= world->width) {
-                world_x = world->width - 1;
-            }
-
-            frame[y * visible_width + x] = world->cells[world_y * world->width + world_x];
-        }
-    }
-
-    overlay_resize_animation(frame, visible_width, visible_height, animation);
-
-    SetConsoleCursorPosition(console, origin);
-    WriteConsoleOutputCharacterA(console, frame, (DWORD)frame_cells, origin, &written);
-
-    free(frame);
+    render_menu_screen(
+        console,
+        console_size->width,
+        console_size->height,
+        "Main Menu",
+        MAIN_MENU_OPTIONS,
+        (int)(sizeof(MAIN_MENU_OPTIONS) / sizeof(MAIN_MENU_OPTIONS[0])),
+        *selected_index,
+        menu_animation);
 }
 
-/* ========================================================================== */
-/* Program Entry                                                               */
-/* ========================================================================== */
+/**
+ * @brief Handle one help-screen frame.
+ *
+ * Enter or Esc returns to the main menu. The help content itself is built by
+ * the render module.
+ */
+static void run_help_screen(
+    HANDLE console,
+    const ConsoleSize *console_size,
+    AppState *app_state,
+    DWORD *last_enter_at,
+    BorderAnimation *menu_animation) {
+    if (((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || enter_pressed()) &&
+        GetTickCount() - *last_enter_at > MENU_MOVE_DELAY_MS) {
+        *last_enter_at = GetTickCount();
+        *app_state = APP_STATE_MENU;
+    }
+
+    render_help_screen(
+        console,
+        console_size->width,
+        console_size->height,
+        menu_animation);
+}
 
 /**
- * @brief Program entry point.
+ * @brief Handle one scrollable pre-generated map chooser frame.
  *
- * Initializes the console, creates the world, seeds the first map, and then
- * continuously processes resize/input/simulation/rendering in the main loop.
+ * The full map list can be longer than the visible menu. `scroll_offset` keeps
+ * the selected item inside a ten-row window.
+ */
+static void run_pregen_menu(
+    HANDLE console,
+    const ConsoleSize *console_size,
+    short world_view_width,
+    short world_view_height,
+    World *world,
+    World *saved_world,
+    Camera *camera,
+    EditCursor *edit_cursor,
+    Simulation *simulation,
+    AppState *app_state,
+    int *selected_index,
+    int *scroll_offset,
+    DWORD *last_move_at,
+    DWORD *last_enter_at,
+    BorderAnimation *menu_animation) {
+    const int pregen_map_count = get_pregen_map_option_count();
+    const int option_count = pregen_map_count + 1;
+    const int max_visible_options = 10;
+    const int visible_count = option_count < max_visible_options ? option_count : max_visible_options;
+    const char *menu_options[10];
+
+    update_menu_selection(
+        selected_index,
+        option_count,
+        last_move_at);
+
+    if (*selected_index < *scroll_offset) {
+        *scroll_offset = *selected_index;
+    } else if (*selected_index >= *scroll_offset + visible_count) {
+        *scroll_offset = *selected_index - visible_count + 1;
+    }
+
+    if (*scroll_offset < 0) {
+        *scroll_offset = 0;
+    }
+
+    if (*scroll_offset > option_count - visible_count) {
+        *scroll_offset = option_count - visible_count;
+    }
+
+    for (int i = 0; i < visible_count; ++i) {
+        int option_index = *scroll_offset + i;
+
+        if (option_index < pregen_map_count) {
+            menu_options[i] = get_pregen_map_option_name(option_index);
+        } else {
+            menu_options[i] = "Back";
+        }
+    }
+
+    if (enter_pressed() && GetTickCount() - *last_enter_at > MENU_MOVE_DELAY_MS) {
+        *last_enter_at = GetTickCount();
+
+        if (*selected_index < pregen_map_count) {
+            open_editor_with_seed(
+                world,
+                saved_world,
+                camera,
+                edit_cursor,
+                simulation,
+                world_view_width,
+                world_view_height,
+                app_state,
+                get_pregen_map_option_seed(*selected_index));
+        } else if (*selected_index == pregen_map_count) {
+            *app_state = APP_STATE_MENU;
+        }
+    }
+
+    render_menu_screen(
+        console,
+        console_size->width,
+        console_size->height,
+        "Maps",
+        menu_options,
+        visible_count,
+        *selected_index - *scroll_offset,
+        menu_animation);
+}
+
+/**
+ * @brief Run one editor-mode frame.
  *
- * @return 0 on normal exit, 1 if initialization or runtime allocation fails.
+ * This function combines editor input, world actions, cursor blinking, optional
+ * overlays, and the transition into running mode. It only renders when the main
+ * loop says a redraw is needed or when a world action forces immediate feedback.
+ */
+static void run_edit_mode(
+    HANDLE console,
+    const ConsoleSize *console_size,
+    short world_view_width,
+    short world_view_height,
+    int render_scale,
+    World *world,
+    World *saved_world,
+    Camera *camera,
+    EditCursor *edit_cursor,
+    Simulation *simulation,
+    AppState *app_state,
+    DWORD *last_enter_at,
+    int *show_edit_hud,
+    DWORD *last_hud_toggle_at,
+    int *show_minimap,
+    DWORD *last_minimap_toggle_at,
+    ActionMessage *action_message,
+    int should_render,
+    BorderAnimation *game_animation) {
+    int downscale_changed;
+    WorldAction reset_action;
+    const char *action_text;
+
+    reset_action = update_reset_from_input(
+        world,
+        saved_world,
+        camera,
+        edit_cursor,
+        simulation,
+        world_view_width,
+        world_view_height);
+    clamp_camera(camera, world, world_view_width, world_view_height);
+    update_camera_from_input(camera, world, world_view_width, world_view_height);
+    update_edit_cursor_from_input(edit_cursor, world);
+    update_pattern_selection_from_input(edit_cursor);
+    update_edit_toggle_from_input(edit_cursor, world);
+    update_clear_from_input(world, simulation);
+    update_hud_toggle_from_input(show_edit_hud, last_hud_toggle_at);
+    update_minimap_toggle_from_input(show_minimap, last_minimap_toggle_at);
+    downscale_changed = update_downscale_from_input(
+        world,
+        saved_world,
+        camera,
+        edit_cursor,
+        simulation,
+        world_view_width,
+        world_view_height);
+    action_text = get_world_action_message(reset_action);
+    if (action_text != NULL) {
+        show_action_message(action_message, action_text);
+    }
+    action_text = get_world_action_message(downscale_changed);
+    if (action_text != NULL) {
+        show_action_message(action_message, action_text);
+    }
+    update_cursor_blink(edit_cursor);
+
+    if (enter_pressed() && GetTickCount() - *last_enter_at > MENU_MOVE_DELAY_MS) {
+        *last_enter_at = GetTickCount();
+        capture_run_start(saved_world, world, simulation);
+        *app_state = APP_STATE_RUNNING;
+    }
+
+    if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) &&
+        GetTickCount() - *last_enter_at > MENU_MOVE_DELAY_MS) {
+        *last_enter_at = GetTickCount();
+        *app_state = APP_STATE_MENU;
+    }
+
+    if (should_render || downscale_changed) {
+        render_edit_screen(
+            console,
+            console_size->width,
+            console_size->height,
+            world,
+            camera,
+            edit_cursor,
+            *show_edit_hud,
+            *show_minimap,
+            get_visible_action_message(action_message),
+            render_scale,
+            game_animation);
+    }
+}
+
+/**
+ * @brief Run one live-simulation frame.
+ *
+ * Handles speed, pause, reset/downscale, camera movement, optional Conway step,
+ * and rendering. Returning zero means the simulation could not allocate the
+ * next generation and the app should exit with an error.
+ */
+static int run_running_mode(
+    HANDLE console,
+    const ConsoleSize *console_size,
+    short world_view_width,
+    short world_view_height,
+    int render_scale,
+    World *world,
+    World *saved_world,
+    Camera *camera,
+    EditCursor *edit_cursor,
+    Simulation *simulation,
+    AppState *app_state,
+    DWORD *last_enter_at,
+    int *show_edit_hud,
+    DWORD *last_hud_toggle_at,
+    int *show_minimap,
+    DWORD *last_minimap_toggle_at,
+    ActionMessage *action_message,
+    int should_render,
+    BorderAnimation *game_animation) {
+    int downscale_changed;
+    WorldAction reset_action;
+    const char *action_text;
+    DWORD previous_delay = simulation->step_delay_ms;
+
+    update_speed_from_input(simulation);
+    if (simulation->step_delay_ms != previous_delay) {
+        show_action_message_format(action_message, "Speed:", simulation->step_delay_ms);
+    }
+    update_pause_from_input(simulation);
+    update_hud_toggle_from_input(show_edit_hud, last_hud_toggle_at);
+    update_minimap_toggle_from_input(show_minimap, last_minimap_toggle_at);
+    reset_action = update_reset_from_input(
+        world,
+        saved_world,
+        camera,
+        edit_cursor,
+        simulation,
+        world_view_width,
+        world_view_height);
+    downscale_changed = update_downscale_from_input(
+        world,
+        saved_world,
+        camera,
+        edit_cursor,
+        simulation,
+        world_view_width,
+        world_view_height);
+    action_text = get_world_action_message(reset_action);
+    if (action_text != NULL) {
+        show_action_message(action_message, action_text);
+    }
+    action_text = get_world_action_message(downscale_changed);
+    if (action_text != NULL) {
+        show_action_message(action_message, action_text);
+    }
+    clamp_camera(camera, world, world_view_width, world_view_height);
+    update_camera_from_input(camera, world, world_view_width, world_view_height);
+
+    if (!simulation->paused) {
+        if (!try_step_simulation(world, simulation)) {
+            return 0;
+        }
+    }
+
+    if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) &&
+        GetTickCount() - *last_enter_at > MENU_MOVE_DELAY_MS) {
+        *last_enter_at = GetTickCount();
+        simulation->paused = 1;
+        *app_state = APP_STATE_EDIT;
+    }
+
+    if (should_render || downscale_changed) {
+        render_running_screen(
+            console,
+            console_size->width,
+            console_size->height,
+            world,
+            camera,
+            *show_edit_hud,
+            *show_minimap,
+            get_visible_action_message(action_message),
+            render_scale,
+            game_animation);
+    }
+    return 1;
+}
+
+/**
+ * @brief Program entry point containing menu, edit mode, and running simulation flow.
+ *
+ * The main loop continuously reads console size/font information, updates world
+ * capacity, preserves camera center through zoom/resize, dispatches the active
+ * screen, and sleeps briefly to avoid burning CPU.
  */
 int main(void) {
     HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
     ConsoleSize console_size;
     ConsoleSize previous_size;
     World world = {0};
-    ResizeAnimation resize_animation = {0};
+    World saved_world = {0};
     Camera camera = {0};
     Simulation simulation = {0};
+    EditCursor edit_cursor = {0};
+    BorderAnimation game_animation = {0};
+    BorderAnimation menu_animation = {0};
+    AppState app_state = APP_STATE_MENU;
+    int main_menu_selected = 0;
+    int pregen_menu_selected = 0;
+    int pregen_menu_scroll_offset = 0;
+    DWORD menu_last_move_at = 0;
+    DWORD pregen_last_move_at = 0;
+    DWORD last_enter_at = 0;
+    DWORD last_hud_toggle_at = 0;
+    DWORD last_minimap_toggle_at = 0;
+    DWORD last_zoom_change_at = 0;
+    DWORD last_game_render_at = 0;
+    int resize_offset_x = 0;
+    int resize_offset_y = 0;
+    short base_font_width = 0;
+    short base_font_height = 0;
+    short previous_world_view_width = 0;
+    short previous_world_view_height = 0;
+    int show_edit_hud = 0;
+    int show_minimap = 0;
+    AppState previous_app_state = APP_STATE_EXIT;
+    ActionMessage action_message = {0};
 
     if (console == INVALID_HANDLE_VALUE || !get_console_size(console, &console_size)) {
         fprintf(stderr, "Failed to read the console size.\n");
@@ -876,60 +675,227 @@ int main(void) {
     srand((unsigned int)time(NULL));
     hide_cursor(console);
     previous_size = console_size;
+    previous_world_view_width = console_size.width;
+    previous_world_view_height = console_size.height;
+    initialize_simulation(&simulation);
+    get_console_font_size(console, &base_font_width, &base_font_height);
 
-    simulation.step_delay_ms = INITIAL_SIMULATION_DELAY_MS;
-    simulation.last_step_at = GetTickCount();
-    simulation.last_speed_change_at = GetTickCount();
-    simulation.last_reset_at = GetTickCount();
-
-    if (!create_world(
-            &world,
-            console_size.width * WORLD_SCALE_FACTOR > MIN_WORLD_WIDTH
-                ? console_size.width * WORLD_SCALE_FACTOR
-                : MIN_WORLD_WIDTH,
-            console_size.height * WORLD_SCALE_FACTOR > MIN_WORLD_HEIGHT
-                ? console_size.height * WORLD_SCALE_FACTOR
-                : MIN_WORLD_HEIGHT)) {
-        fprintf(stderr, "Failed to allocate the world grid.\n");
+    if (!initialize_worlds(&world, &saved_world, &console_size)) {
+        fprintf(stderr, "Failed to allocate the world grids.\n");
         return 1;
     }
-    clear_world(&world, DEAD_CELL);
-    seed_demo_patterns(&world);
-    center_camera(&camera, &world, console_size.width, console_size.height);
 
-    while (1) {
-        if (get_console_size(console, &console_size)) {
-            if (!ensure_world_capacity(&world, console_size.width, console_size.height)) {
-                fprintf(stderr, "Failed to resize the world grid.\n");
-                free(world.cells);
-                free_resize_animation(&resize_animation);
-                return 1;
-            }
+    start_border_animation(
+        &menu_animation,
+        console_size.width,
+        console_size.height,
+        MENU_EDGE_CHARSET,
+        MENU_EDGE_FRAME_MS,
+        0,
+        1);
 
-            if (console_size.width != previous_size.width || console_size.height != previous_size.height) {
-                start_resize_animation(&resize_animation, console_size.width, console_size.height);
-                previous_size = console_size;
-            }
+    while (app_state != APP_STATE_EXIT) {
+        short current_font_width = base_font_width;
+        short current_font_height = base_font_height;
+        int render_scale = 1;
+        short world_view_width;
+        short world_view_height;
+        int zoom_view_changed;
+        int center_x_before_zoom;
+        int center_y_before_zoom;
+        int console_size_changed;
+        int force_render;
+        int should_render_gameplay;
+        DWORD render_interval_ms;
 
-            update_speed_from_input(&simulation);
-            update_reset_from_input(&world, &camera, &simulation, console_size.width, console_size.height);
-            clamp_camera(&camera, &world, console_size.width, console_size.height);
-            update_camera_from_input(&camera, &world, console_size.width, console_size.height);
-
-            if (!try_step_simulation(&world, &simulation)) {
-                fprintf(stderr, "Failed to advance the simulation.\n");
-                free(world.cells);
-                free_resize_animation(&resize_animation);
-                return 1;
-            }
-
-            render_world(console, &world, console_size.width, console_size.height, &camera, &resize_animation);
+        if (!get_console_size(console, &console_size)) {
+            Sleep(FRAME_DELAY_MS);
+            continue;
         }
+
+        update_console_zoom_from_input(console, &last_zoom_change_at);
+        get_console_size(console, &console_size);
+        if (get_console_font_size(console, &current_font_width, &current_font_height)) {
+            render_scale = get_world_render_scale(
+                base_font_width,
+                base_font_height,
+                current_font_width,
+                current_font_height);
+        }
+        world_view_width = get_world_view_size(console_size.width, render_scale);
+        world_view_height = get_world_view_size(console_size.height, render_scale);
+        zoom_view_changed =
+            (world_view_width != previous_world_view_width) ||
+            (world_view_height != previous_world_view_height);
+        center_x_before_zoom = camera.x + (previous_world_view_width / 2);
+        center_y_before_zoom = camera.y + (previous_world_view_height / 2);
+        render_interval_ms = get_render_interval_ms(render_scale);
+        console_size_changed =
+            (console_size.width != previous_size.width) ||
+            (console_size.height != previous_size.height);
+
+        resize_offset_x = 0;
+        resize_offset_y = 0;
+        if (!resize_world_buffers(
+                &world,
+                &saved_world,
+                world_view_width,
+                world_view_height,
+                &resize_offset_x,
+                &resize_offset_y)) {
+            fprintf(stderr, "Failed to resize the world grids.\n");
+            cleanup(&world, &saved_world, &game_animation, &menu_animation);
+            return 1;
+        }
+
+        handle_resize(
+            &console_size,
+            world_view_width,
+            world_view_height,
+            &previous_size,
+            app_state,
+            &menu_animation,
+            &game_animation,
+            &camera,
+            &edit_cursor,
+            resize_offset_x,
+            resize_offset_y,
+            &world);
+
+        if (zoom_view_changed) {
+            center_x_before_zoom += resize_offset_x;
+            center_y_before_zoom += resize_offset_y;
+            camera.x = center_x_before_zoom - (world_view_width / 2);
+            camera.y = center_y_before_zoom - (world_view_height / 2);
+            clamp_camera(&camera, &world, world_view_width, world_view_height);
+        }
+
+        force_render =
+            (app_state != previous_app_state) ||
+            console_size_changed ||
+            zoom_view_changed ||
+            resize_offset_x != 0 ||
+            resize_offset_y != 0;
+
+        should_render_gameplay =
+            force_render ||
+            (GetTickCount() - last_game_render_at >= render_interval_ms);
+
+        switch (app_state) {
+            case APP_STATE_MENU:
+                run_main_menu(
+                    console,
+                    &console_size,
+                    world_view_width,
+                    world_view_height,
+                    &world,
+                    &saved_world,
+                    &camera,
+                    &edit_cursor,
+                    &simulation,
+                    &app_state,
+                    &main_menu_selected,
+                    &menu_last_move_at,
+                    &last_enter_at,
+                    &menu_animation);
+                break;
+
+            case APP_STATE_HELP:
+                run_help_screen(
+                    console,
+                    &console_size,
+                    &app_state,
+                    &last_enter_at,
+                    &menu_animation);
+                break;
+
+            case APP_STATE_PREGEN_MENU:
+                run_pregen_menu(
+                    console,
+                    &console_size,
+                    world_view_width,
+                    world_view_height,
+                    &world,
+                    &saved_world,
+                    &camera,
+                    &edit_cursor,
+                    &simulation,
+                    &app_state,
+                    &pregen_menu_selected,
+                    &pregen_menu_scroll_offset,
+                    &pregen_last_move_at,
+                    &last_enter_at,
+                    &menu_animation);
+                break;
+
+            case APP_STATE_EDIT:
+                run_edit_mode(
+                    console,
+                    &console_size,
+                    world_view_width,
+                    world_view_height,
+                    render_scale,
+                    &world,
+                    &saved_world,
+                    &camera,
+                    &edit_cursor,
+                    &simulation,
+                    &app_state,
+                    &last_enter_at,
+                    &show_edit_hud,
+                    &last_hud_toggle_at,
+                    &show_minimap,
+                    &last_minimap_toggle_at,
+                    &action_message,
+                    should_render_gameplay,
+                    &game_animation);
+                if (should_render_gameplay) {
+                    last_game_render_at = GetTickCount();
+                }
+                break;
+
+            case APP_STATE_RUNNING:
+                if (!run_running_mode(
+                        console,
+                        &console_size,
+                        world_view_width,
+                        world_view_height,
+                        render_scale,
+                        &world,
+                        &saved_world,
+                        &camera,
+                        &edit_cursor,
+                        &simulation,
+                        &app_state,
+                        &last_enter_at,
+                        &show_edit_hud,
+                        &last_hud_toggle_at,
+                        &show_minimap,
+                        &last_minimap_toggle_at,
+                        &action_message,
+                        should_render_gameplay,
+                        &game_animation)) {
+                    fprintf(stderr, "Failed to advance the simulation.\n");
+                    cleanup(&world, &saved_world, &game_animation, &menu_animation);
+                    return 1;
+                }
+                if (should_render_gameplay) {
+                    last_game_render_at = GetTickCount();
+                }
+                break;
+
+            case APP_STATE_EXIT:
+            default:
+                break;
+        }
+
+        previous_app_state = app_state;
+        previous_world_view_width = world_view_width;
+        previous_world_view_height = world_view_height;
 
         Sleep(FRAME_DELAY_MS);
     }
 
-    free(world.cells);
-    free_resize_animation(&resize_animation);
+    cleanup(&world, &saved_world, &game_animation, &menu_animation);
     return 0;
 }

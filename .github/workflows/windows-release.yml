@@ -1,0 +1,117 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag. If empty, the workflow uses windows-<run number>."
+        required: false
+        type: string
+      prerelease:
+        description: "Mark the GitHub release as a prerelease."
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    name: Build and publish Windows binary
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      BUILD_DIR: build
+      BUILD_CONFIG: Release
+      EXE_NAME: Console_CGOL.exe
+      RELEASE_EXE_NAME: Console_CGOL_Windows_x64.exe
+      RELEASE_ZIP_NAME: Console_CGOL_Windows_x64.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: >
+          cmake
+          -S .
+          -B $env:BUILD_DIR
+          -G "Visual Studio 17 2022"
+          -A x64
+
+      - name: Build release executable
+        run: cmake --build $env:BUILD_DIR --config $env:BUILD_CONFIG --parallel
+
+      - name: Run tests
+        run: ctest --test-dir $env:BUILD_DIR --build-config $env:BUILD_CONFIG --output-on-failure
+
+      - name: Prepare release files
+        run: |
+          $distDir = "dist"
+          $builtExe = Join-Path $env:BUILD_DIR "$env:BUILD_CONFIG\$env:EXE_NAME"
+          $releaseExe = Join-Path $distDir $env:RELEASE_EXE_NAME
+          $releaseZip = Join-Path $distDir $env:RELEASE_ZIP_NAME
+
+          if (!(Test-Path -LiteralPath $builtExe)) {
+            throw "Expected executable was not found: $builtExe"
+          }
+
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+          Copy-Item -LiteralPath $builtExe -Destination $releaseExe -Force
+          Compress-Archive -Path $releaseExe -DestinationPath $releaseZip -Force
+
+      - name: Compute release metadata
+        id: release_meta
+        run: |
+          $manualTag = "${{ github.event.inputs.release_tag }}"
+          $manualPrerelease = "${{ github.event.inputs.prerelease }}"
+
+          if ([string]::IsNullOrWhiteSpace($manualTag)) {
+            $tag = "windows-${{ github.run_number }}"
+          } else {
+            $tag = $manualTag.Trim()
+          }
+
+          if ([string]::IsNullOrWhiteSpace($manualPrerelease)) {
+            $prerelease = "true"
+          } else {
+            $prerelease = $manualPrerelease.ToLowerInvariant()
+          }
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "title=Windows build $tag" >> $env:GITHUB_OUTPUT
+          "prerelease=$prerelease" >> $env:GITHUB_OUTPUT
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Console_CGOL_Windows_x64
+          path: |
+            dist/${{ env.RELEASE_EXE_NAME }}
+            dist/${{ env.RELEASE_ZIP_NAME }}
+          if-no-files-found: error
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.release_meta.outputs.title }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease }}
+          files: |
+            dist/${{ env.RELEASE_EXE_NAME }}
+            dist/${{ env.RELEASE_ZIP_NAME }}
